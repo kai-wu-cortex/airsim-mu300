@@ -254,35 +254,129 @@ func allowedReleaseDownload(raw string) bool {
 	}
 	return false
 }
-func downloadUpdate(ctx context.Context, raw, path string, limit int64) error {
-	if !allowedReleaseDownload(raw) {
-		return errors.New("更新下载地址无效")
-	}
-	client := &http.Client{Timeout: 3 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+
+// Retry only read-only downloads. Signature checks and installation never retry.
+const updateDownloadAttempts = 3
+
+var errUpdateRedirect = errors.New("更新下载跳转被拒绝")
+
+func updateDownloadClient() *http.Client {
+	return &http.Client{Timeout: 3 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if len(via) > 5 || !allowedReleaseDownload(r.URL.String()) {
-			return errors.New("更新下载跳转被拒绝")
+			return errUpdateRedirect
 		}
 		return nil
 	}}
-	req, _ := http.NewRequestWithContext(ctx, "GET", raw, nil)
-	resp, e := client.Do(req)
-	if e != nil {
-		return errors.New("下载失败，请检查网络后重试")
+}
+
+func downloadUpdate(ctx context.Context, raw, path string, limit int64) error {
+	return downloadUpdateWithClient(ctx, updateDownloadClient(), raw, path, limit, time.Second)
+}
+
+func downloadUpdateWithClient(ctx context.Context, client *http.Client, raw, path string, limit int64, retryDelay time.Duration) error {
+	if !allowedReleaseDownload(raw) {
+		return errors.New("更新下载地址无效")
+	}
+	if limit <= 0 || limit > 64<<20 {
+		return errors.New("更新下载大小限制无效")
+	}
+	var err error
+	attempt := 0
+	for attempt < updateDownloadAttempts {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s：更新任务已取消或超时", filepath.Base(path))
+		}
+		attempt++
+		var retry bool
+		retry, err = downloadUpdateAttempt(ctx, client, raw, path, limit)
+		if err == nil {
+			return nil
+		}
+		if !retry || attempt == updateDownloadAttempts || ctx.Err() != nil {
+			break
+		}
+		timer := time.NewTimer(time.Duration(attempt) * retryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("%s：更新任务已取消或超时", filepath.Base(path))
+		case <-timer.C:
+		}
+	}
+	// Never include signed CDN URLs or raw network errors in persistent job state.
+	return fmt.Errorf("%s（下载尝试 %d 次）：%w", filepath.Base(path), attempt, err)
+}
+
+func updateTransferError(ctx context.Context, err error, received int64) error {
+	if ctx.Err() != nil {
+		return errors.New("更新任务已取消或超时")
+	}
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return fmt.Errorf("下载超时（已接收 %d 字节），请检查设备到 GitHub 的网络", received)
+	}
+	return fmt.Errorf("下载连接中断（已接收 %d 字节），请检查设备到 GitHub 的网络", received)
+}
+
+func downloadUpdateAttempt(ctx context.Context, client *http.Client, raw, path string, limit int64) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
+	if err != nil {
+		return false, errors.New("更新下载地址无效")
+	}
+	// The signed checksum describes the asset bytes, not an HTTP content encoding.
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("User-Agent", "AirSIM-MU300-update-download")
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, errUpdateRedirect) {
+			return false, errUpdateRedirect
+		}
+		return true, updateTransferError(ctx, err, 0)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return errors.New("Release 文件不可下载或尚未发布完整")
+	if resp.StatusCode != http.StatusOK {
+		retry := resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode == 500 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504
+		return retry, fmt.Errorf("Release 下载返回 HTTP %d，请检查文件是否已发布及网络是否受限", resp.StatusCode)
 	}
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		return e
+	if resp.ContentLength > limit {
+		return false, fmt.Errorf("文件超出下载限制（声明 %d 字节，上限 %d 字节）", resp.ContentLength, limit)
 	}
-	defer f.Close()
-	n, e := io.Copy(f, io.LimitReader(resp.Body, limit+1))
-	if e != nil || n > limit {
-		return errors.New("下载不完整或文件超出限制")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return false, errors.New("无法创建更新临时文件，请检查 /tmp 空间与写入权限")
 	}
-	return f.Sync()
+	complete := false
+	defer func() {
+		f.Close()
+		if !complete {
+			os.Remove(path)
+		}
+	}()
+	n, err := io.Copy(f, io.LimitReader(resp.Body, limit+1))
+	if n > limit {
+		return false, fmt.Errorf("文件超出下载限制（已接收 %d 字节，上限 %d 字节）", n, limit)
+	}
+	if err != nil {
+		var diskError *os.PathError
+		if errors.As(err, &diskError) {
+			return false, errors.New("更新临时文件写入失败，请检查 /tmp 可用空间")
+		}
+		return true, updateTransferError(ctx, err, n)
+	}
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		return true, fmt.Errorf("下载不完整（已接收 %d 字节，预期 %d 字节）", n, resp.ContentLength)
+	}
+	if n == 0 {
+		return false, errors.New("Release 返回空文件，拒绝继续安装")
+	}
+	if err = f.Sync(); err != nil {
+		return false, errors.New("更新临时文件保存失败，请检查 /tmp 可用空间")
+	}
+	if err = f.Close(); err != nil {
+		return false, errors.New("更新临时文件关闭失败，拒绝继续安装")
+	}
+	complete = true
+	return false, nil
 }
 func checksumFor(manifest []byte, name string) (string, error) {
 	found := ""
@@ -474,6 +568,7 @@ func installUpdate(data, tag string) error {
 			name  string
 			limit int64
 		}{{"SHA256SUMS", 65536}, {"airsim-dev.pem", 16384}, {name, 64 << 20}} {
+			set("downloading", "正在下载 "+f.name+"；网络中断最多尝试 3 次，电话服务保持关闭")
 			if e = downloadUpdate(ctx, base+f.name, filepath.Join(work, f.name), f.limit); e != nil {
 				return e
 			}

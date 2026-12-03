@@ -93,3 +93,19 @@ test('invalid or expired relative TTL cannot revive a code; old server remains c
  const t=setup({...idle(),pairing:{code:'012345',expires_at:Date.now()+90000}});
  assert.ok(t.elements.some(n=>n.className==='as-code is-active'&&n.textContent==='012345'));
 });
+
+test('U30 AirSIM panel sends heartbeat only on explicit click and preserves call controls',async()=>{
+ const online={...idle(),mode:'cloud',relay:{cloud_enabled:true,configured:true,command_connected:true}};
+ const t=setup(online);const heartbeat=t.elements.find(n=>n.tag==='button'&&n.textContent==='立即发送心跳');
+ assert.equal(heartbeat.disabled,false);assert.equal(t.requests.length,0);assert.match(t.root.textContent,/云端已连接/);
+ let finish;t.setReply(()=>new Promise(resolve=>{finish=resolve}));
+ t.type('15550001111');const request=heartbeat.attrs.click();await heartbeat.attrs.click();
+ assert.deepEqual(t.requests,[{method:'heartbeat_send',args:[]}]);assert.equal(heartbeat.disabled,true);
+ assert.equal(t.buttons.dial.disabled,false); // Heartbeat does not lock call controls.
+ await t.poll();assert.equal(heartbeat.disabled,true);
+ finish({ok:true});await request;assert.match(t.root.textContent,/Relay 已接受心跳/);
+ t.setReply(async()=>({ok:false,error:'云端配对资料不完整'}));await heartbeat.attrs.click();assert.match(t.root.textContent,/云端配对资料不完整/);assert.doesNotMatch(t.root.textContent,/Relay 已接受心跳/);
+ for(const state of [{...online,mode:'local'},{...online,relay:{cloud_enabled:false}},{...online,relay:{cloud_enabled:true,management_blocked:'relay_pairing_required'}},{running:false}]){
+  t.setState(state);await t.poll();assert.equal(heartbeat.disabled,true);const count=t.requests.length;await heartbeat.attrs.click();assert.equal(t.requests.length,count);
+ }
+});

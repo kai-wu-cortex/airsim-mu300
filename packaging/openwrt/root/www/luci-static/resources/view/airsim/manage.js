@@ -5,6 +5,7 @@
 'require rpc';
 'require poll';
 
+var sendHeartbeat = rpc.declare({object:'airsim', method:'heartbeat_send', expect:{}, reject:true, nobatch:true});
 var getSettings = rpc.declare({object:'airsim', method:'settings_get', expect:{}, reject:true});
 var getStatus = rpc.declare({object:'airsim', method:'status', expect:{}, reject:true});
 var saveSettings = rpc.declare({object:'airsim', method:'settings_save', params:['config'], expect:{}, reject:true, nobatch:true});
@@ -52,6 +53,7 @@ return baseclass.extend({
   if (!config || !config.ok || !config.settings) return E('p', {'role':'alert'}, config && config.error || '无法读取管理设置，请检查插件安装；不会用默认值覆盖已有设置。');
   var settings = config.settings;
   var feedback = E('p', {'class':'as-management-feedback','role':'status','aria-live':'polite'});
+  var heartbeatFeedback = E('p',{'class':'as-caption',role:'status','aria-live':'polite'});
   var relay = E('p', {'class':'as-copy'}), runtime = E('p', {'class':'as-caption'});
   var updateResult = E('p', {'role':'status','aria-live':'polite','class':'as-copy'}, '正在读取自动检查结果…');
   var updateInfo = data[2] || {}, updateKnown = !!updateInfo.ok, latest = '', confirmedTag = '';
@@ -67,6 +69,7 @@ return baseclass.extend({
    state = s;
    relay.textContent = relayDescription(s);
    runtime.textContent = s.running ? '当前运行：配对 ' + s.pairing_port + ' / 控制 ' + s.control_port + ' / PCM ' + s.pcm_port : '服务已停止或状态不可用。保存的设置将在下次启动时使用。';
+   buttons.heartbeat.disabled = pending || !s.running || !s.agent || !s.agent.reachable || s.mode !== 'cloud' || !s.relay || s.relay.cloud_enabled !== true || !!s.relay.management_blocked;
    buttons.save.disabled = pending || !!updateInfo.busy || !editable();
    buttons.diagnostics.disabled = pending;
    buttons.updates.disabled = pending;
@@ -178,6 +181,13 @@ return baseclass.extend({
   var cancelUpdate = E('button',{type:'button','class':'as-button as-secondary',click:function(){confirmation.hidden=true;confirmedTag='';refresh(state);}},'取消');
   confirmation.appendChild(confirmationText);
   confirmation.appendChild(E('div',{'class':'as-buttons'},[buttons.confirm,cancelUpdate]));
+  buttons.heartbeat = E('button',{type:'button','class':'as-button as-primary',click:async function(){
+   if(pending || buttons.heartbeat.disabled)return;
+   pending=true;heartbeatFeedback.textContent='正在发送心跳…';refresh(state);
+   try { var result=await sendHeartbeat(); if(!result || result.ok!==true)throw Error(result && result.error || '发送结果未确认'); heartbeatFeedback.textContent='Relay 已接受心跳，请回到 AirSIM 刷新云端自检。'; }
+   catch(e){heartbeatFeedback.textContent=e.message || '发送结果未确认，请刷新自检；不会自动重试。';}
+   finally{pending=false;refresh(state);}
+  }},'立即发送心跳');
   buttons.save = E('button',{type:'button','class':'as-button as-primary',click:save},'保存设置');
   buttons.diagnostics = E('button',{type:'button','class':'as-button as-secondary',click:diagnostics},'导出脱敏诊断');
   buttons.updates = E('button',{type:'button','class':'as-button as-primary',click:updates},'检查更新');
@@ -198,7 +208,7 @@ return baseclass.extend({
      buttons.save,feedback
     ]),
     E('div',{'class':'as-management-stack'},[
-     E('section',{'class':'as-card'},[E('h3',{},'Relay 与运行状态'),relay,runtime,E('p',{'class':'as-caption'},'“已配置”不等于公网可达；命令通道连接也不代表双向语音已验收。')]),
+     E('section',{'class':'as-card'},[E('h3',{},'Relay 与运行状态'),relay,runtime,buttons.heartbeat,heartbeatFeedback,E('p',{'class':'as-caption'},'“已配置”不等于公网可达；命令通道连接也不代表双向语音已验收。')]),
      E('section',{'class':'as-card'},[E('h3',{},'维护工具'),E('p',{'class':'as-copy'},'导出可分享的状态报告。'),E('p',{'class':'as-caption'},'不读取短信正文，不导出号码、IP、Relay 地址、标识、配对码、密钥、原始日志或音频；不会自动上传。'),buttons.diagnostics,
       E('hr',{}),E('h3',{},'插件更新'),appearance.switchField('自动检查更新（每 6 小时）',automatic),appearance.switchField('包含开发预览版',previews),E('p',{'class':'as-caption'},'自动检查只获取公开版本信息，不自动安装。先在概览关闭电话服务，再更新；安装前验证签名、设备与通话/短信空闲状态。'),buttons.updates,updateResult,buttons.install,confirmation,jobResult,updateLink]),
      E('section',{'class':'as-card'},[E('h3',{},'版本说明'),E('p',{'class':'as-copy'},'当前安装：'+config.version),E('ul',{'class':'as-instructions'},[
@@ -212,7 +222,7 @@ return baseclass.extend({
    ui.card('连接模式',[E('label',{'class':'as-field'},['连接方式',fields.mode]),E('p',{'class':'as-caption'},'仅局域网会禁用 Relay；云端模式保留局域网通路。')]),
    ui.card('Relay 地址',[E('label',{'class':'as-field'},['Relay HTTPS 地址',fields.relay_url]),E('p',{'class':'as-caption'},'留空跟随配对地址。变更后需在客户端设置相同地址并重新配对。')]),
    ui.card('端口与接口',[E('label',{'class':'as-field'},['可信 LAN 接口',fields.interface]),E('label',{'class':'as-field'},['Tailscale 接口（可选）',fields.tunnel_interface]),E('label',{'class':'as-field'},['配对端口',fields.pair_port]),E('label',{'class':'as-field'},['控制端口',fields.control_port]),E('label',{'class':'as-field'},['PCM 端口',fields.pcm_port])]),
-   ui.card('运行状态',[relay,runtime]),ui.card('保存',[E('p',{'class':'as-caption'},'先在概览关闭服务，保存后再手动启动。'),buttons.save,feedback])
+   ui.card('运行状态',[relay,runtime,buttons.heartbeat,heartbeatFeedback,E('p',{'class':'as-caption'},'使用现有配对资料上报设备、SIM 和信号状态。未配对或云端禁用时无法发送；不重启服务。')]),ui.card('保存',[E('p',{'class':'as-caption'},'先在概览关闭服务，保存后再手动启动。'),buttons.save,feedback])
   ],E('span',{'class':'as-version'},'v'+config.version));
   if(section==='maintenance')return {
    update:ui.card('插件更新',[appearance.switchField('自动检查更新（每 6 小时）',automatic),appearance.switchField('包含开发预览版',previews),E('p',{'class':'as-caption'},'只检查，不自动安装。升级须先关闭服务并确认。'),buttons.updates,updateResult,buttons.install,confirmation,jobResult,updateLink]),

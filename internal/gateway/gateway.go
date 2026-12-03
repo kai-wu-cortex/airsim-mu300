@@ -220,10 +220,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/health" {
 		w.Header().Set("Content-Type", "application/json")
-		capable, number, battery := g.agentIdentity(r.Context())
+		capable, number, battery, slots := g.agentIdentity(r.Context())
 		health := map[string]any{"ok": true, "version": 1, "transport": "vowlan", "agent_id": g.id, "identity_proof": Sign(key, "AIRSIM-HEALTH1\n"+nonce+"\n"+g.id), "canonical_call_ids": capable, "phone_number": number, "agent_kind": "mu300", "device_name": "AirSIM MU300", "manufacturer": "ZTE", "model": "MU300"}
 		if g.watchBackend != nil {
 			health["watch_direct_version"] = 2
+		}
+		if slots != nil {
+			health["sim_slots"] = slots
 		}
 		if battery != nil {
 			health["battery"] = battery
@@ -299,16 +302,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (g *Gateway) agentIdentity(parent context.Context) (bool, string, *batteryReading) {
+func (g *Gateway) agentIdentity(parent context.Context) (bool, string, *batteryReading, json.RawMessage) {
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:8575/api/health", nil)
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return false, "", nil
+		return false, "", nil, nil
 	}
 	defer resp.Body.Close()
 	var health struct {
+		SIMSlots  json.RawMessage `json:"sim_slots"`
 		Battery   json.RawMessage `json:"battery"`
 		OK        bool            `json:"ok"`
 		Canonical bool            `json:"canonical_call_ids"`
@@ -316,9 +320,9 @@ func (g *Gateway) agentIdentity(parent context.Context) (bool, string, *batteryR
 		Number    string          `json:"phone_number"`
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 32768)).Decode(&health) != nil || health.Profile != "mu300-openwrt" {
-		return false, "", nil
+		return false, "", nil, nil
 	}
-	return health.OK && health.Canonical, health.Number, validBattery(health.Battery, time.Now())
+	return health.OK && health.Canonical, health.Number, validBattery(health.Battery, time.Now()), validMU300SIMSlots(health.SIMSlots, time.Now())
 }
 
 func signedDialReceipt(request, response []byte, nonce string, key []byte) ([]byte, error) {

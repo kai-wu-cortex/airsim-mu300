@@ -13,7 +13,7 @@ index 928dc2e..fbda46e 100644
  		p.recordFailure()
  		p.debug("error", command, err.Error())
 diff --git a/module/module-agent/calls.go b/module/module-agent/calls.go
-index 2a9bfce..9fe50d4 100644
+index 2a9bfce..b1cc34e 100644
 --- a/module/module-agent/calls.go
 +++ b/module/module-agent/calls.go
 @@ -210,11 +210,18 @@ func (a *agent) handleURC(line string) {
@@ -95,7 +95,24 @@ index 2a9bfce..9fe50d4 100644
  		PollIntervalSeconds: 5, LastPollError: lastError, Revision: revision,
  	}
  }
-@@ -642,10 +667,25 @@ func (a *agent) dial(response http.ResponseWriter, request *http.Request) {
+@@ -544,6 +569,7 @@ func (a *agent) callEvents(response http.ResponseWriter, request *http.Request)
+ }
+ 
+ type agentEventPayload struct {
++	SIMSlots    *[]mu300SIMSlot   `json:"sim_slots,omitempty"`
+ 	Revision    uint64            `json:"revision"`
+ 	SMSRevision uint64            `json:"sms_revision"`
+ 	SMSPending  int               `json:"sms_pending"`
+@@ -558,7 +584,7 @@ func (a *agent) agentEventSnapshot() agentEventPayload {
+ 	a.mu.RUnlock()
+ 	return agentEventPayload{
+ 		Revision: revision, SMSRevision: smsRevision, SMSPending: smsPending,
+-		Call: a.callStatusSnapshot(),
++		Call: a.callStatusSnapshot(), SIMSlots: a.mu300HeartbeatSIMSlots(),
+ 	}
+ }
+ 
+@@ -642,10 +668,25 @@ func (a *agent) dial(response http.ResponseWriter, request *http.Request) {
  		// Gateway consumes this additive operation identity when it proves the
  		// Telecom/backend mapping to iOS; never reject its forwarded request.
  		OperationID string `json:"operation_id,omitempty"`
@@ -121,7 +138,7 @@ index 2a9bfce..9fe50d4 100644
  	result, err := a.dialNumber(body.Number)
  	if err != nil {
  		writeError(response, http.StatusBadGateway, err.Error())
-@@ -655,6 +695,9 @@ func (a *agent) dial(response http.ResponseWriter, request *http.Request) {
+@@ -655,6 +696,9 @@ func (a *agent) dial(response http.ResponseWriter, request *http.Request) {
  }
  
  func (a *agent) dialNumber(raw string) (map[string]any, error) {
@@ -131,7 +148,7 @@ index 2a9bfce..9fe50d4 100644
  	number := normalizeDialNumber(raw)
  	if number == "" || len(number) > 82 {
  		return nil, errors.New("号码为空、过长或包含非法字符")
-@@ -726,6 +769,9 @@ func (a *agent) answerCall() error {
+@@ -726,6 +770,9 @@ func (a *agent) answerCall() error {
  }
  
  func (a *agent) answerCallForID(expectedID string) error {
@@ -141,7 +158,7 @@ index 2a9bfce..9fe50d4 100644
  	a.mu.Lock()
  	if expectedID != "" && (a.calls.Active == nil || a.calls.Active.ID != expectedID) {
  		a.mu.Unlock()
-@@ -777,6 +823,9 @@ func (a *agent) rejectCall() error {
+@@ -777,6 +824,9 @@ func (a *agent) rejectCall() error {
  }
  
  func (a *agent) rejectCallForID(expectedID string) error {
@@ -151,7 +168,7 @@ index 2a9bfce..9fe50d4 100644
  	if a.profile.AndroidTelecom {
  		commandID, err := randomUUID()
  		if err != nil {
-@@ -832,6 +881,15 @@ func (a *agent) hangup(response http.ResponseWriter, request *http.Request) {
+@@ -832,6 +882,15 @@ func (a *agent) hangup(response http.ResponseWriter, request *http.Request) {
  	if !ok {
  		return
  	}
@@ -167,7 +184,7 @@ index 2a9bfce..9fe50d4 100644
  	if err := a.requireActiveCallID(callID); err != nil {
  		writeError(response, http.StatusBadGateway, err.Error())
  		return
-@@ -848,6 +906,9 @@ func (a *agent) hangupCall() error {
+@@ -848,6 +907,9 @@ func (a *agent) hangupCall() error {
  }
  
  func (a *agent) hangupCallForID(expectedID string) error {
@@ -177,7 +194,7 @@ index 2a9bfce..9fe50d4 100644
  	if a.profile.AndroidTelecom {
  		commandID, err := randomUUID()
  		if err != nil {
-@@ -964,6 +1025,9 @@ func (a *agent) sendDTMFDigitForCall(digit, expectedID string) error {
+@@ -964,6 +1026,9 @@ func (a *agent) sendDTMFDigitForCall(digit, expectedID string) error {
  	if len(digit) != 1 || !strings.Contains("0123456789*#", digit) {
  		return errors.New("DTMF 仅支持 0-9、*、#")
  	}
@@ -188,30 +205,59 @@ index 2a9bfce..9fe50d4 100644
  		commandID, err := randomUUID()
  		if err != nil {
 diff --git a/module/module-agent/cellular_recovery.go b/module/module-agent/cellular_recovery.go
-index e2142ad..67920ad 100644
+index e2142ad..26a3fe7 100644
 --- a/module/module-agent/cellular_recovery.go
 +++ b/module/module-agent/cellular_recovery.go
-@@ -208,15 +208,19 @@ func (a *agent) cloudHeartbeatLoop() {
- 		registration := a.modem.RegistrationText
- 		recovery := a.modem.RecoveryState
- 		signal := a.modem.SignalDBM
-+		signalObservedAtMS := a.modem.SignalObservedAtMS
- 		a.mu.RUnlock()
- 		if state == "" {
- 			state = "unregistered"
- 		}
- 		atHealth := a.at.healthSnapshot()
- 		err := a.push.sendHeartbeat(agentHeartbeatSnapshot{
+@@ -203,21 +203,7 @@ func (a *agent) cloudHeartbeatLoop() {
+ 	defer timer.Stop()
+ 	for {
+ 		<-timer.C
+-		a.mu.RLock()
+-		state := a.modem.CellularState
+-		registration := a.modem.RegistrationText
+-		recovery := a.modem.RecoveryState
+-		signal := a.modem.SignalDBM
+-		a.mu.RUnlock()
+-		if state == "" {
+-			state = "unregistered"
+-		}
+-		atHealth := a.at.healthSnapshot()
+-		err := a.push.sendHeartbeat(agentHeartbeatSnapshot{
 -			ATOK: atHealth.ConsecutiveFailures < 3, CellularState: state,
-+			PhoneNumber: a.mu300HeartbeatPhoneNumber(),
-+			Battery:     a.mu300BatterySnapshot(),
-+			ATOK:        atHealth.ConsecutiveFailures < 3, CellularState: state,
- 			CellularRegistration: registration, CellularRecovery: recovery,
- 			ECMCarrier: readDebugFile(usbCarrierPath), SignalDBM: signal,
-+			SignalObservedAtMS: signalObservedAtMS,
- 		})
+-			CellularRegistration: registration, CellularRecovery: recovery,
+-			ECMCarrier: readDebugFile(usbCarrierPath), SignalDBM: signal,
+-		})
++		err := a.push.sendHeartbeat(a.heartbeatSnapshot())
  		if err != nil {
  			a.debug.add("cloud", "heartbeat", "Agent 云端心跳失败", err.Error(), nil)
+ 		} else if syncErr := a.syncCloudCommandsOnce(); syncErr != nil {
+@@ -226,3 +212,26 @@ func (a *agent) cloudHeartbeatLoop() {
+ 		timer.Reset(30 * time.Second)
+ 	}
+ }
++
++func (a *agent) heartbeatSnapshot() agentHeartbeatSnapshot {
++	a.mu.RLock()
++	state := a.modem.CellularState
++	registration := a.modem.RegistrationText
++	recovery := a.modem.RecoveryState
++	signal := a.modem.SignalDBM
++	signalObservedAtMS := a.modem.SignalObservedAtMS
++	a.mu.RUnlock()
++	if state == "" {
++		state = "unregistered"
++	}
++	atHealth := a.at.healthSnapshot()
++	return agentHeartbeatSnapshot{
++		PhoneNumber: a.mu300HeartbeatPhoneNumber(),
++		SIMSlots:    a.mu300HeartbeatSIMSlots(),
++		Battery:     a.mu300BatterySnapshot(),
++		ATOK:        atHealth.ConsecutiveFailures < 3, CellularState: state,
++		CellularRegistration: registration, CellularRecovery: recovery,
++		ECMCarrier: readDebugFile(usbCarrierPath), SignalDBM: signal,
++		SignalObservedAtMS: signalObservedAtMS,
++	}
++}
 diff --git a/module/module-agent/cloud_audio_policy.go b/module/module-agent/cloud_audio_policy.go
 new file mode 100644
 index 0000000..d2b2351
@@ -944,7 +990,7 @@ index 0357f2d..cbb0b28 100644
  	switch {
  	case len(payload) < 126:
 diff --git a/module/module-agent/cloud_command.go b/module/module-agent/cloud_command.go
-index f3de002..1c8ef8f 100644
+index f3de002..1f2a47c 100644
 --- a/module/module-agent/cloud_command.go
 +++ b/module/module-agent/cloud_command.go
 @@ -34,6 +34,7 @@ type cloudDeviceCommand struct {
@@ -963,7 +1009,7 @@ index f3de002..1c8ef8f 100644
 +		var value map[string]any
 +		var err error
 +		if a.profile.Name == "mu300-openwrt" {
-+			value, err = a.mu300DialFor("relay", command.Number, "cloud-"+mu300DialHash(command.CommandID), "")
++			value, err = a.mu300DialFor("relay", command.Number, "cloud-"+mu300DialHash(command.CommandID), command.SIMAccount)
 +		} else {
 +			value, err = a.dialNumber(command.Number)
 +		}
@@ -1167,39 +1213,130 @@ index 0000000..e29ea58
 +	}
 +}
 diff --git a/module/module-agent/main.go b/module/module-agent/main.go
-index 338c9a6..f9e5034 100644
+index 338c9a6..be77f43 100644
 --- a/module/module-agent/main.go
 +++ b/module/module-agent/main.go
-@@ -29,6 +29,16 @@ const (
+@@ -29,57 +29,81 @@ const (
  )
  
  type agent struct {
-+	mu300BatteryRoot     string // Empty in production; fixture root for read-only battery tests.
-+	mu300WatchMu         sync.Mutex
-+	mu300WatchBindings   map[watchIdentity]*watchBinding // guarded by mu300WatchMu
-+	mu300Operations      *mu300OperationStore
-+	mu300SMS             *mu300SMSBackend
-+	mu300URC             *mu300URCTail
-+	mu300EarlySequence   uint64
-+	mu300EarlyCall       string
-+	mu300EarlyFreshCall  string
-+	mu300EarlyPollAt     time.Time
- 	at                   *atPort
- 	profile              runtimeProfile
- 	gpsCommand           func(string, time.Duration) (string, error)
-@@ -67,6 +77,11 @@ type agent struct {
- 	callControlCommand   func(string, time.Duration) (string, error)
- 	callControlSleep     func(time.Duration)
- 	callControlDelays    []time.Duration
-+	mu300CallMu          sync.Mutex
-+	mu300Calls           map[int]callRecord   // guarded by mu; one identity per live CLCC slot
-+	mu300Uncertain       map[string]bool      // guarded by mu300CallMu; never repeat an unconfirmed hold/swap
-+	mu300GoneSince       map[string]time.Time // guarded by mu; first snapshot that missed a live call
-+	mu300DialWindow      time.Duration        // optional override of the dial confirmation budget
- 	cloudCommandExecMu   sync.Mutex
- 	cloudCommandMu       sync.Mutex
- 	cloudCommandResults  map[string]cloudCommandResult
-@@ -80,6 +95,9 @@ type agent struct {
+-	at                   *atPort
+-	profile              runtimeProfile
+-	gpsCommand           func(string, time.Duration) (string, error)
+-	started              time.Time
+-	mu                   sync.RWMutex
+-	modem                modemStatus
+-	calls                callTracker
+-	messages             []storedSMS
+-	smsAuto              bool
+-	smsError             string
+-	gps                  gpsTracker
+-	muted                bool
+-	isRecording          bool
+-	force4GOff           bool
+-	voice                voiceTracker
+-	voiceBackend         voiceBackendConfig
+-	voiceBackendErr      error
+-	defaultRoute         func() map[string]string
+-	esimMu               sync.Mutex
+-	rxStart              uint64
+-	txStart              uint64
+-	callRefresh          chan struct{}
+-	callChanged          chan struct{}
+-	callRevision         uint64
+-	smsNotices           chan smsStorageRef
+-	eventChanged         chan struct{}
+-	eventRevision        uint64
+-	smsRevision          uint64
+-	smsRescanRequested   bool
+-	smsRescanRevision    uint64
+-	debug                debugLog
+-	push                 *pushManager
+-	cloudCallMu          sync.Mutex
+-	cloudCallCancel      context.CancelFunc
+-	cloudCallCurrent     *cloudCallDescriptor
+-	callControlCommand   func(string, time.Duration) (string, error)
+-	callControlSleep     func(time.Duration)
+-	callControlDelays    []time.Duration
+-	cloudCommandExecMu   sync.Mutex
+-	cloudCommandMu       sync.Mutex
+-	cloudCommandResults  map[string]cloudCommandResult
+-	cloudCommandExpiry   map[string]time.Time
+-	hangupFlight         operationFlight
+-	usbFaults            *usbFaultStore
+-	cellularRecovery     *cellularRecoveryTracker
+-	router               *routerManager
+-	android              *androidControl
+-	pairRegistrationSync func()
++	mu300BatteryRoot          string // Empty in production; fixture root for read-only battery tests.
++	mu300WatchMu              sync.Mutex
++	mu300WatchBindings        map[watchIdentity]*watchBinding // guarded by mu300WatchMu
++	mu300Operations           *mu300OperationStore
++	mu300SMS                  *mu300SMSBackend
++	mu300URC                  *mu300URCTail
++	mu300EarlySequence        uint64
++	mu300EarlyCall            string
++	mu300EarlyFreshCall       string
++	mu300EarlyPollAt          time.Time
++	at                        *atPort
++	profile                   runtimeProfile
++	gpsCommand                func(string, time.Duration) (string, error)
++	started                   time.Time
++	mu                        sync.RWMutex
++	modem                     modemStatus
++	calls                     callTracker
++	messages                  []storedSMS
++	smsAuto                   bool
++	smsError                  string
++	gps                       gpsTracker
++	muted                     bool
++	isRecording               bool
++	force4GOff                bool
++	voice                     voiceTracker
++	voiceBackend              voiceBackendConfig
++	voiceBackendErr           error
++	defaultRoute              func() map[string]string
++	esimMu                    sync.Mutex
++	rxStart                   uint64
++	txStart                   uint64
++	callRefresh               chan struct{}
++	callChanged               chan struct{}
++	callRevision              uint64
++	smsNotices                chan smsStorageRef
++	eventChanged              chan struct{}
++	eventRevision             uint64
++	smsRevision               uint64
++	smsRescanRequested        bool
++	smsRescanRevision         uint64
++	debug                     debugLog
++	push                      *pushManager
++	cloudCallMu               sync.Mutex
++	cloudCallCancel           context.CancelFunc
++	cloudCallCurrent          *cloudCallDescriptor
++	callControlCommand        func(string, time.Duration) (string, error)
++	callControlSleep          func(time.Duration)
++	callControlDelays         []time.Duration
++	mu300CallMu               sync.Mutex
++	mu300Calls                map[int]callRecord   // guarded by mu; one identity per live CLCC slot
++	mu300Uncertain            map[string]bool      // guarded by mu300CallMu; never repeat an unconfirmed hold/swap
++	mu300GoneSince            map[string]time.Time // guarded by mu; first snapshot that missed a live call
++	mu300SIMGeneration        uint64               // guarded by mu; invalidates in-flight metadata across observed transitions
++	mu300HeartbeatMu          sync.Mutex
++	mu300HeartbeatLast        time.Time
++	mu300SignalGeneration     uint64
++	mu300SIMSignalNotBeforeMS int64
++	mu300SIMObservedAt        time.Time     // guarded by mu; actual successful CPIN sample, never heartbeat time
++	mu300DialWindow           time.Duration // optional override of the dial confirmation budget
++	cloudCommandExecMu        sync.Mutex
++	cloudCommandMu            sync.Mutex
++	cloudCommandResults       map[string]cloudCommandResult
++	cloudCommandExpiry        map[string]time.Time
++	hangupFlight              operationFlight
++	usbFaults                 *usbFaultStore
++	cellularRecovery          *cellularRecoveryTracker
++	router                    *routerManager
++	android                   *androidControl
++	pairRegistrationSync      func()
  }
  
  func newAgent(atPath string) *agent {
@@ -1209,7 +1346,7 @@ index 338c9a6..f9e5034 100644
  	voiceBackend, voiceBackendErr := loadVoiceBackend(os.Getenv)
  	androidToken, androidTokenErr := loadAndroidControlToken(os.Getenv)
  	service := &agent{
-@@ -96,6 +114,12 @@ func newAgent(atPath string) *agent {
+@@ -96,6 +120,12 @@ func newAgent(atPath string) *agent {
  		voiceBackend:        voiceBackend,
  		voiceBackendErr:     voiceBackendErr,
  	}
@@ -1222,7 +1359,7 @@ index 338c9a6..f9e5034 100644
  	service.at.setURCHandler(service.handleURC)
  	service.pairRegistrationSync = service.syncPushRegistration
  	service.push.onCallDelivered = service.startCloudCall
-@@ -148,13 +172,18 @@ func main() {
+@@ -148,13 +178,18 @@ func main() {
  	}
  
  	service := newAgent(atDevice)
@@ -1243,7 +1380,7 @@ index 338c9a6..f9e5034 100644
  	if modemAvailable {
  		defer service.at.close()
  		service.at.startURCMonitor()
-@@ -194,6 +223,9 @@ func main() {
+@@ -194,6 +229,9 @@ func main() {
  		IdleTimeout:       30 * time.Second,
  		MaxHeaderBytes:    16 << 10,
  	}
@@ -1253,7 +1390,7 @@ index 338c9a6..f9e5034 100644
  
  	stop := make(chan os.Signal, 1)
  	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-@@ -205,7 +237,7 @@ func main() {
+@@ -205,7 +243,7 @@ func main() {
  		_ = server.Shutdown(ctx)
  	}()
  
@@ -1262,8 +1399,11 @@ index 338c9a6..f9e5034 100644
  	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
  		logger.Fatalf("HTTP 服务退出: %v", err)
  	}
-@@ -301,9 +333,14 @@ func (a *agent) routes(logger *log.Logger) http.Handler {
+@@ -299,11 +337,17 @@ func (a *agent) routes(logger *log.Logger) http.Handler {
+ 	mux.HandleFunc("/api/events", a.agentEvents)
+ 	mux.HandleFunc("/api/push/register", a.pushRegister)
  	mux.HandleFunc("/api/push/status", a.pushStatus)
++	mux.HandleFunc("/api/push/heartbeat", a.mu300SendHeartbeat)
  	mux.HandleFunc("/api/push/mode", a.pushMode)
  	mux.HandleFunc("/api/calls/status", a.callStatus)
 +	mux.HandleFunc("/api/calls/resolve", a.mu300ResolvePushedCall)
@@ -1277,7 +1417,7 @@ index 338c9a6..f9e5034 100644
  	mux.HandleFunc("/api/calls/answer", a.answer)
  	mux.HandleFunc("/api/calls/reject", a.reject)
  	mux.HandleFunc("/api/calls/hangup", a.hangup)
-@@ -398,7 +435,7 @@ func (a *agent) routes(logger *log.Logger) http.Handler {
+@@ -398,7 +442,7 @@ func (a *agent) routes(logger *log.Logger) http.Handler {
  			responseBody = "[debug snapshot body omitted from recursive capture]"
  		}
  		requestBody := requestCapture.text()
@@ -1286,7 +1426,7 @@ index 338c9a6..f9e5034 100644
  			requestBody = "[Android control body omitted]"
  			responseBody = "[SMS/control response body omitted]"
  		}
-@@ -571,6 +608,9 @@ func (a *agent) atKeepaliveLoop() {
+@@ -571,6 +615,9 @@ func (a *agent) atKeepaliveLoop() {
  }
  
  func (a *agent) smsPollLoop() {
@@ -1296,7 +1436,7 @@ index 338c9a6..f9e5034 100644
  	if a.profile.AndroidTelecom {
  		return
  	}
-@@ -605,6 +645,7 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
+@@ -605,6 +652,7 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
  	cellularState := a.modem.CellularState
  	cellularRecovery := a.modem.RecoveryState
  	registrationText := a.modem.RegistrationText
@@ -1304,7 +1444,7 @@ index 338c9a6..f9e5034 100644
  	a.mu.RUnlock()
  	atHealth := a.at.healthSnapshot()
  	hardwareAvailable := a.profile.RequiresModem
-@@ -619,7 +660,7 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
+@@ -619,7 +667,7 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
  	if !atHealth.LastSuccess.IsZero() {
  		lastSuccess = atHealth.LastSuccess.UTC().Format(time.RFC3339Nano)
  	}
@@ -1313,7 +1453,7 @@ index 338c9a6..f9e5034 100644
  		"product":                 "airsim",
  		"ok":                      agentHealthy,
  		"version":                 agentVersion,
-@@ -627,18 +668,23 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
+@@ -627,18 +675,26 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
  		"runtime_profile":         a.profile.Name,
  		"voice_backend":           a.voiceBackendName(),
  		"hardware_available":      hardwareAvailable,
@@ -1332,6 +1472,9 @@ index 338c9a6..f9e5034 100644
  		"cellular_registration":   registrationText,
  		"cellular_recovery":       cellularRecovery,
 -	})
++	}
++	if slots := a.mu300HeartbeatSIMSlots(); slots != nil {
++		payload["sim_slots"] = slots
 +	}
 +	if battery := a.mu300BatterySnapshot(); battery != nil {
 +		payload["battery"] = battery
@@ -1422,10 +1565,10 @@ index b2ff8b6..d404e33 100644
  	for _, line := range strings.Split(response, "\n") {
 diff --git a/module/module-agent/mu300.go b/module/module-agent/mu300.go
 new file mode 100644
-index 0000000..74b762e
+index 0000000..eda81d1
 --- /dev/null
 +++ b/module/module-agent/mu300.go
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,424 @@
 +package main
 +
 +import (
@@ -1572,7 +1715,7 @@ index 0000000..74b762e
 +	if number == "" || len(number) > 82 {
 +		return nil, errors.New("号码为空、过长或包含非法字符")
 +	}
-+	if simAccount != "" {
++	if simAccount != "" && simAccount != mu300SIMAccount {
 +		return nil, errors.New("MU300 仅支持当前物理 SIM，未提供 SIM 切换")
 +	}
 +	if operation == "" || len(operation) > 128 || strings.ContainsAny(operation, "\r\n\x00") {
@@ -1611,6 +1754,11 @@ index 0000000..74b762e
 +	a.mu.RUnlock()
 +	if hasCalls {
 +		return nil, errors.New("MU300 当前已有通话")
++	}
++	if simAccount == mu300SIMAccount {
++		if err := a.mu300RequireCurrentSIM(); err != nil {
++			return nil, err
++		}
 +	}
 +	a.mu.Lock()
 +	a.calls.RecentlyEnded = nil
@@ -1701,13 +1849,36 @@ index 0000000..74b762e
 +}
 +
 +func (a *agent) mu300RefreshModem() {
-+	a.mu300RefreshModemWithSignal(func() *int { return mu300VendorSignalDBM(a.mu300MetadataIdle) })
++	a.mu300RefreshModemWithSample(func() *mu300SignalSample { return mu300VendorSignalSample(a.mu300MetadataIdle) })
 +}
++
++// Compatibility helper for untimestamped firmware/test sources.
 +func (a *agent) mu300RefreshModemWithSignal(vendor func() *int) {
++	a.mu300RefreshModemWithSample(func() *mu300SignalSample {
++		n := vendor()
++		if n == nil {
++			return nil
++		}
++		return &mu300SignalSample{DBM: *n}
++	})
++}
++func (a *agent) mu300RefreshModemWithSample(vendor func() *mu300SignalSample) {
 +	if !a.mu300MetadataIdle() {
 +		return
 +	}
++	if !mu300SIMStable("/") {
++		a.mu300ObserveSIM("", nil, time.Now(), false)
++		return
++	}
++	a.mu.RLock()
++	simGeneration := a.mu300SIMGeneration
++	a.mu.RUnlock()
 +	cpin, pinErr := a.mu300AT("AT+CPIN?", 3*time.Second)
++	cpinObservedAt := time.Now()
++	simReady := pinErr == nil && mu300SIMReady(cpin) && mu300SIMStable("/")
++	if !simReady {
++		a.mu300ObserveSIM("", pinErr, cpinObservedAt, false)
++	}
 +	if !a.mu300MetadataIdle() {
 +		return
 +	}
@@ -1729,6 +1900,7 @@ index 0000000..74b762e
 +		return
 +	}
 +	var signal *int
++	var vendorSample *mu300SignalSample
 +	source := ""
 +	if csqErr == nil {
 +		signal = parseSignalDBM(csq)
@@ -1736,7 +1908,10 @@ index 0000000..74b762e
 +	if signal != nil {
 +		source = "csq_rssi"
 +	} else {
-+		signal = vendor()
++		vendorSample = vendor()
++		if vendorSample != nil {
++			signal = &vendorSample.DBM
++		}
 +		if signal != nil {
 +			source = "vendor_rsrp"
 +		}
@@ -1748,7 +1923,30 @@ index 0000000..74b762e
 +		return
 +	}
 +	if pinErr == nil {
-+		a.modem.SIMInserted = strings.Contains(cpin, "READY")
++		a.modem.SIMInserted = mu300SIMReady(cpin)
++	}
++	if !simReady || simGeneration != a.mu300SIMGeneration || !mu300SIMStable("/") {
++		a.mu300SIMObservedAt = time.Time{}
++		a.mu300SIMSignalNotBeforeMS = time.Now().UnixMilli()
++		// Transport failure is not an observation of removal. Keep the old
++		// scalar value/time to expire naturally, but publish no current roster.
++		if pinErr != nil && mu300SIMStable("/") {
++			a.modem.Operator = ""
++			a.notifyAgentEventChangedLocked()
++			return
++		}
++		a.modem.SignalDBM = nil
++		a.modem.SignalObservedAtMS = 0
++		a.modem.SignalSource = ""
++		a.notifyAgentEventChangedLocked()
++		return
++	}
++	if pinErr == nil {
++		a.modem.SIMInserted = mu300SIMReady(cpin)
++	}
++	a.mu300SIMObservedAt = time.Time{}
++	if simReady && simGeneration == a.mu300SIMGeneration && mu300SIMStable("/") {
++		a.mu300SIMObservedAt = cpinObservedAt
 +	}
 +	if regErr == nil {
 +		a.modem.RegistrationText = registrationText(parseRegistration(reg))
@@ -1764,13 +1962,17 @@ index 0000000..74b762e
 +		a.modem.SignalDBM = signal
 +		a.modem.SignalSource = source
 +		a.modem.SignalObservedAtMS = 0
++		a.mu300SignalGeneration = simGeneration
 +		if source == "csq_rssi" {
 +			a.modem.recordSignal(csq, csqObservedAt)
++		} else if vendorSample != nil {
++			a.modem.SignalObservedAtMS = vendorSample.ObservedAtMS
 +		}
 +		// This legacy field is refresh metadata, not a cloud sample timestamp.
-+		// Vendor RPCs may return cached RSRP; never label that as fresh CSQ.
++		// RSRP retains the native timestamp, never the refresh time.
 +		a.modem.SignalUpdatedAt = time.Now().UTC().Format(time.RFC3339)
 +	}
++	a.notifyAgentEventChangedLocked()
 +}
 +
 +func (a *agent) mu300RefreshNumber() (string, error) {
@@ -4586,6 +4788,228 @@ index 0000000..b28b345
 +		t.Fatal("legacy journal broke")
 +	}
 +}
+diff --git a/module/module-agent/mu300_heartbeat.go b/module/module-agent/mu300_heartbeat.go
+new file mode 100644
+index 0000000..a109ee6
+--- /dev/null
++++ b/module/module-agent/mu300_heartbeat.go
+@@ -0,0 +1,66 @@
++package main
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"time"
++)
++
++var errMU300HeartbeatNotReady = errors.New("cloud heartbeat not configured")
++
++// Loopback management only. The authenticated LAN gateway deliberately does
++// not allow this route. No modem commands, command pulls or timestamp renewal.
++func (a *agent) mu300SendHeartbeat(w http.ResponseWriter, r *http.Request) {
++	if !requireMethod(w, r, http.MethodPost) {
++		return
++	}
++	if a.profile.Name != "mu300-openwrt" {
++		writeJSON(w, 404, map[string]any{"ok": false, "code": "unsupported"})
++		return
++	}
++	fail := func(status int, code string) { writeJSON(w, status, map[string]any{"ok": false, "code": code}) }
++	if !a.mu300HeartbeatMu.TryLock() {
++		fail(409, "busy")
++		return
++	}
++	defer a.mu300HeartbeatMu.Unlock()
++	if time.Since(a.mu300HeartbeatLast) < 5*time.Second {
++		fail(429, "busy")
++		return
++	}
++	a.mu300HeartbeatLast = time.Now()
++	status := a.push.status()
++	if status.ManagementBlocked != "" || !status.CloudEnabled {
++		fail(409, "cloud_disabled")
++		return
++	}
++	if _, ready := a.push.commandRegistration(); !ready {
++		fail(409, "pairing_required")
++		return
++	}
++	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
++	defer cancel()
++	err := a.push.sendHeartbeatContext(ctx, a.heartbeatSnapshot(), true)
++	if errors.Is(err, errMU300HeartbeatNotReady) {
++		fail(409, "pairing_required")
++		return
++	}
++	if err != nil {
++		code := "relay_unreachable"
++		var relayErr *relayCommandHTTPError
++		if errors.As(err, &relayErr) {
++			if relayErr.Status == 401 || relayErr.Status == 403 {
++				code = "relay_auth_failed"
++			} else {
++				code = "relay_rejected"
++			}
++		}
++		if ctx.Err() != nil {
++			code = "timeout"
++		}
++		fail(502, code)
++		return
++	}
++	writeJSON(w, 200, map[string]any{"ok": true, "sent_at": time.Now().UTC().Format(time.RFC3339)})
++}
+diff --git a/module/module-agent/mu300_heartbeat_test.go b/module/module-agent/mu300_heartbeat_test.go
+new file mode 100644
+index 0000000..bf160ec
+--- /dev/null
++++ b/module/module-agent/mu300_heartbeat_test.go
+@@ -0,0 +1,144 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func heartbeatTestAgent(t *testing.T, server *httptest.Server) *agent {
++	t.Helper()
++	a := testMU300Calls(t, func(string, time.Duration) (string, error) { t.Fatal("manual heartbeat queried modem"); return "", nil })
++	a.at = &atPort{}
++	a.push.client = server.Client()
++	reg := testPushRegistration(server.URL)
++	reg.AndroidAgentID = "mu300-test"
++	if err := a.push.store(reg); err != nil {
++		t.Fatal(err)
++	}
++	a.modem.SIMInserted = true
++	a.modem.CellularState = "registered"
++	now := time.Now()
++	a.mu300ObserveSIM("+CPIN: READY\nOK", nil, now, true)
++	n := -93
++	a.modem.SignalDBM = &n
++	a.modem.SignalSource = "csq_rssi"
++	a.modem.SignalObservedAtMS = now.UnixMilli()
++	return a
++}
++func TestManualHeartbeatSendsActualRosterOnce(t *testing.T) {
++	var count atomic.Int32
++	var got agentHeartbeatEvent
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != "POST" || r.URL.Path != "/v1/events/heartbeat" {
++			t.Error("unexpected request")
++		}
++		if json.NewDecoder(r.Body).Decode(&got) != nil {
++			t.Error("bad heartbeat")
++		}
++		count.Add(1)
++		w.WriteHeader(202)
++	}))
++	defer server.Close()
++	a := heartbeatTestAgent(t, server)
++	original := a.modem.SignalObservedAtMS
++	w := httptest.NewRecorder()
++	a.mu300SendHeartbeat(w, httptest.NewRequest("POST", "/api/push/heartbeat", nil))
++	if w.Code != 200 || count.Load() != 1 || got.AgentID != "mu300-test" || got.SIMSlots == nil || len(*got.SIMSlots) != 1 || (*got.SIMSlots)[0].Signal.ObservedAtMS != original {
++		t.Fatal("heartbeat lost identity/sample or was not accepted")
++	}
++	w = httptest.NewRecorder()
++	a.mu300SendHeartbeat(w, httptest.NewRequest("POST", "/api/push/heartbeat", nil))
++	if w.Code != 429 || count.Load() != 1 {
++		t.Fatal("rapid retry not fenced")
++	}
++}
++func TestManualHeartbeatFailuresNeverReportSuccess(t *testing.T) {
++	for _, code := range []int{401, 403, 500} {
++		t.Run(http.StatusText(code), func(t *testing.T) {
++			var count atomic.Int32
++			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				count.Add(1)
++				w.WriteHeader(code)
++				w.Write([]byte("secret fixture must not escape"))
++			}))
++			defer server.Close()
++			a := heartbeatTestAgent(t, server)
++			w := httptest.NewRecorder()
++			a.mu300SendHeartbeat(w, httptest.NewRequest("POST", "/api/push/heartbeat", nil))
++			var body struct {
++				OK   bool
++				Code string
++			}
++			json.Unmarshal(w.Body.Bytes(), &body)
++			want := "relay_rejected"
++			if code == 401 || code == 403 {
++				want = "relay_auth_failed"
++			}
++			if w.Code != 502 || body.OK || body.Code != want || count.Load() != 1 {
++				t.Fatal("failure hidden or retried")
++			}
++		})
++	}
++}
++func TestManualHeartbeatDisabledMissingAndCanceled(t *testing.T) {
++	var count atomic.Int32
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { count.Add(1); w.WriteHeader(202) }))
++	defer server.Close()
++	for _, kind := range []string{"local", "disabled", "missing", "bad-agent", "canceled", "get", "busy"} {
++		t.Run(kind, func(t *testing.T) {
++			a := heartbeatTestAgent(t, server)
++			method := "POST"
++			switch kind {
++			case "local":
++				a.push.config.LocalMode = true
++			case "disabled":
++				b := false
++				a.push.config.CloudEnabled = &b
++			case "missing":
++				a.push.config.DeviceSecret = ""
++			case "bad-agent":
++				a.push.config.AndroidAgentID = ""
++			case "get":
++				method = "GET"
++			case "busy":
++				a.mu300HeartbeatMu.Lock()
++				defer a.mu300HeartbeatMu.Unlock()
++			}
++			req := httptest.NewRequest(method, "/api/push/heartbeat", nil)
++			if kind == "canceled" {
++				ctx, cancel := context.WithCancel(req.Context())
++				cancel()
++				req = req.WithContext(ctx)
++			}
++			w := httptest.NewRecorder()
++			a.mu300SendHeartbeat(w, req)
++			if w.Code == 200 || count.Load() != 0 {
++				t.Fatal("invalid request sent or reported success")
++			}
++		})
++	}
++}
++
++func TestRegistrationImmediatelySendsMU300Heartbeat(t *testing.T) {
++	var sequence []string
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		sequence = append(sequence, r.URL.Path)
++		w.Header().Set("Content-Type", "application/json")
++		if r.URL.Path == "/v2/commands/pull" {
++			w.Write([]byte(`{"commands":[]}`))
++			return
++		}
++		w.WriteHeader(202)
++	}))
++	defer server.Close()
++	a := heartbeatTestAgent(t, server)
++	a.syncPushRegistration()
++	if len(sequence) < 2 || sequence[0] != "/v1/devices/register" || sequence[1] != "/v1/events/heartbeat" {
++		t.Fatal("registration did not immediately send heartbeat")
++	}
++}
 diff --git a/module/module-agent/mu300_management.go b/module/module-agent/mu300_management.go
 new file mode 100644
 index 0000000..62596f2
@@ -5854,10 +6278,10 @@ index 0000000..cb34c3c
 +}
 diff --git a/module/module-agent/mu300_signal.go b/module/module-agent/mu300_signal.go
 new file mode 100644
-index 0000000..9a9a067
+index 0000000..301ae8b
 --- /dev/null
 +++ b/module/module-agent/mu300_signal.go
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,130 @@
 +package main
 +
 +import (
@@ -5874,8 +6298,13 @@ index 0000000..9a9a067
 +// Both known firmware RPCs are read-only. Never use a direct serial port.
 +// The caller checks idle before and after each request and discards results if
 +// a call starts. Each request is bounded; native stderr is never surfaced.
-+func mu300VendorSignalDBM(idle func() bool) *int {
-+	return mu300ReadVendorSignal(mu300SignalCommand, func() bool {
++type mu300SignalSample struct {
++	DBM          int
++	ObservedAtMS int64 // Native sample time; zero when the RPC supplies none.
++}
++
++func mu300VendorSignalSample(idle func() bool) *mu300SignalSample {
++	return mu300ReadVendorSignalSample(mu300SignalCommand, func() bool {
 +		if !idle() {
 +			return false
 +		}
@@ -5908,6 +6337,13 @@ index 0000000..9a9a067
 +	return out.Bytes(), err
 +}
 +func mu300ReadVendorSignal(run func(context.Context, string, string) ([]byte, error), idle func() bool) *int {
++	sample := mu300ReadVendorSignalSample(run, idle)
++	if sample == nil {
++		return nil
++	}
++	return &sample.DBM
++}
++func mu300ReadVendorSignalSample(run func(context.Context, string, string) ([]byte, error), idle func() bool) *mu300SignalSample {
 +	for _, rpc := range []struct{ object, args string }{{"mu300.modem", `{"slot":"0"}`}, {"mu300dash", `{}`}} {
 +		if !idle() {
 +			return nil
@@ -5919,7 +6355,7 @@ index 0000000..9a9a067
 +			return nil
 +		}
 +		if err == nil {
-+			if signal := parseMU300VendorSignalAt(out, time.Now(), rpc.object == "mu300dash"); signal != nil {
++			if signal := parseMU300VendorSampleAt(out, time.Now(), rpc.object == "mu300dash"); signal != nil {
 +				return signal
 +			}
 +		}
@@ -5930,6 +6366,13 @@ index 0000000..9a9a067
 +	return parseMU300VendorSignalAt(out, time.Now(), false)
 +}
 +func parseMU300VendorSignalAt(out []byte, now time.Time, requireTimestamp bool) *int {
++	sample := parseMU300VendorSampleAt(out, now, requireTimestamp)
++	if sample == nil {
++		return nil
++	}
++	return &sample.DBM
++}
++func parseMU300VendorSampleAt(out []byte, now time.Time, requireTimestamp bool) *mu300SignalSample {
 +	if len(out) > 65536 {
 +		return nil
 +	}
@@ -5961,7 +6404,11 @@ index 0000000..9a9a067
 +			continue
 +		}
 +		dbm := int(math.Round(value))
-+		return &dbm
++		sample := &mu300SignalSample{DBM: dbm}
++		if payload.TS != nil && *payload.TS > 0 {
++			sample.ObservedAtMS = *payload.TS * 1000
++		}
++		return sample
 +	}
 +	return nil
 +}
@@ -6125,6 +6572,156 @@ index 0000000..f87e53f
 +		t.Fatal("idle guard renewed observation")
 +	}
 +}
+diff --git a/module/module-agent/mu300_signal_slots_test.go b/module/module-agent/mu300_signal_slots_test.go
+new file mode 100644
+index 0000000..a995473
+--- /dev/null
++++ b/module/module-agent/mu300_signal_slots_test.go
+@@ -0,0 +1,144 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func TestMU300NativeRSRPTimestampSurvivesBothTransports(t *testing.T) {
++	a := testMU300Calls(t, func(cmd string, _ time.Duration) (string, error) {
++		switch cmd {
++		case "AT+CPIN?":
++			return "+CPIN: READY\nOK", nil
++		case "AT+CSQ":
++			return "+CSQ: 99,99\nOK", nil
++		default:
++			return "OK", nil
++		}
++	})
++	a.at = &atPort{}
++	at := time.Now().Add(-10 * time.Second).Truncate(time.Second)
++	sample := parseMU300VendorSampleAt([]byte(fmt.Sprintf(`{"ts":%d,"sig":{"rsrp":-96}}`, at.Unix())), time.Now(), true)
++	if sample == nil || sample.ObservedAtMS != at.UnixMilli() {
++		t.Fatal("native timestamp lost")
++	}
++	a.mu300RefreshModemWithSample(func() *mu300SignalSample { return sample })
++	received := make(chan json.RawMessage, 2)
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var body map[string]json.RawMessage
++		if json.NewDecoder(r.Body).Decode(&body) != nil {
++			t.Error("bad heartbeat")
++			w.WriteHeader(400)
++			return
++		}
++		received <- body["sim_slots"]
++		w.WriteHeader(202)
++	}))
++	defer server.Close()
++	push := newPushManager(filepath.Join(t.TempDir(), "push.json"))
++	push.client = server.Client()
++	if err := push.store(testPushRegistration(server.URL)); err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < 2; i++ {
++		// Re-reading the same cache must not turn it into a new observation.
++		a.mu300RefreshModemWithSample(func() *mu300SignalSample { return sample })
++		slots := a.mu300HeartbeatSIMSlots()
++		if slots == nil || len(*slots) != 1 || (*slots)[0].Signal == nil || (*slots)[0].Signal.Level != 2 || (*slots)[0].Signal.ObservedAtMS != at.UnixMilli() {
++			t.Fatal("cloud roster missing native RSRP")
++		}
++		if a.modem.SignalObservedAtMS != at.UnixMilli() || a.modem.SignalSource != "vendor_rsrp" {
++			t.Fatal("RSRP retimestamped or relabeled")
++		}
++		local := a.agentEventSnapshot()
++		b, _ := json.Marshal(local.SIMSlots)
++		c, _ := json.Marshal(slots)
++		if err := push.sendHeartbeat(agentHeartbeatSnapshot{CellularState: "registered", SIMSlots: slots}); err != nil {
++			t.Fatal(err)
++		}
++		if string(<-received) != string(c) {
++			t.Fatal("HTTPS heartbeat lost RSRP")
++		}
++		if string(b) != string(c) {
++			t.Fatal("local event differs from cloud")
++		}
++		w := httptest.NewRecorder()
++		a.health(w, httptest.NewRequest("GET", "/api/health", nil))
++		var h map[string]json.RawMessage
++		if json.Unmarshal(w.Body.Bytes(), &h) != nil || string(h["sim_slots"]) != string(c) {
++			t.Fatal("local health lacks roster")
++		}
++	}
++	// A SIM transition invalidates even a still-fresh native cache from before it.
++	a.mu300ObserveSIM("", nil, time.Now(), false)
++	a.mu300RefreshModemWithSample(func() *mu300SignalSample { return sample })
++	if slots := a.mu300HeartbeatSIMSlots(); len(*slots) != 1 || (*slots)[0].Signal != nil {
++		t.Fatal("borrowed pre-switch signal")
++	}
++}
++
++func TestMU300VendorSignalTimeValidityAndExpiry(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	for _, tc := range []struct {
++		body  string
++		valid bool
++		at    int64
++	}{
++		{fmt.Sprintf(`{"ts":%d,"nr":{"rsrp":-90}}`, now.Unix()-20), true, now.Add(-20 * time.Second).UnixMilli()},
++		{`{"sig":{"rsrp":-90}}`, true, 0},
++		{fmt.Sprintf(`{"ts":%d,"sig":{"rsrp":-90}}`, now.Unix()-61), false, 0},
++		{fmt.Sprintf(`{"ts":%d,"sig":{"rsrp":-90}}`, now.Unix()+6), false, 0},
++	} {
++		sample := parseMU300VendorSampleAt([]byte(tc.body), now, false)
++		if (sample != nil) != tc.valid || (sample != nil && sample.ObservedAtMS != tc.at) {
++			t.Fatal("timestamp validation failed")
++		}
++	}
++	a := testMU300Calls(t, nil)
++	a.modem.SIMInserted = true
++	a.mu300ObserveSIM("+CPIN: READY\nOK", nil, now, true)
++	n := -96
++	a.modem.SignalDBM = &n
++	a.modem.SignalSource = "vendor_rsrp"
++	for _, offset := range []time.Duration{-301 * time.Second, time.Second} {
++		a.modem.SignalObservedAtMS = now.Add(offset).UnixMilli()
++		if (*a.mu300HeartbeatSIMSlotsAt(t.TempDir(), now))[0].Signal != nil {
++			t.Fatal("expired/future signal retained")
++		}
++	}
++	a.mu300ObserveSIM("+CPIN: SIM PIN\nOK", nil, now, false)
++	if len(*a.agentEventSnapshot().SIMSlots) != 0 {
++		t.Fatal("event did not clear roster")
++	}
++}
++
++func TestMU300SignalTransientFailureRetainsUnexpiredSlotObservation(t *testing.T) {
++	fail := false
++	a := testMU300Calls(t, func(cmd string, _ time.Duration) (string, error) {
++		if cmd == "AT+CPIN?" {
++			return "+CPIN: READY\nOK", nil
++		}
++		if cmd == "AT+CSQ" {
++			if fail {
++				return "", errors.New("synthetic timeout")
++			}
++			return "+CSQ: 20,99\nOK", nil
++		}
++		return "OK", nil
++	})
++	a.mu300RefreshModemWithSample(func() *mu300SignalSample { return nil })
++	at := time.Now().Add(-20 * time.Second).UnixMilli()
++	a.modem.SignalObservedAtMS = at
++	fail = true
++	a.mu300RefreshModemWithSample(func() *mu300SignalSample { return nil })
++	slots := a.mu300HeartbeatSIMSlots()
++	if len(*slots) != 1 || (*slots)[0].Signal == nil || (*slots)[0].Signal.ObservedAtMS != at {
++		t.Fatal("transient CSQ failure dropped or renewed signal")
++	}
++}
 diff --git a/module/module-agent/mu300_signal_test.go b/module/module-agent/mu300_signal_test.go
 new file mode 100644
 index 0000000..aac81ee
@@ -6278,12 +6875,495 @@ index 0000000..aac81ee
 +		t.Fatal("no heartbeat")
 +	}
 +}
+diff --git a/module/module-agent/mu300_sim_roster.go b/module/module-agent/mu300_sim_roster.go
+new file mode 100644
+index 0000000..2355449
+--- /dev/null
++++ b/module/module-agent/mu300_sim_roster.go
+@@ -0,0 +1,147 @@
++package main
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++const mu300SIMAccount = "0" // Existing native single-SIM handle, also used by SMS.
++const mu300SIMRosterTTL = 300 * time.Second
++
++type mu300SIMSignal struct {
++	Level        int   `json:"level"`
++	ObservedAtMS int64 `json:"observed_at_ms"`
++}
++type mu300SIMSlot struct {
++	ID           string          `json:"id"`
++	Label        string          `json:"label"`
++	Default      bool            `json:"default"`
++	DefaultVoice bool            `json:"is_default_voice"`
++	DefaultSMS   bool            `json:"is_default_sms"`
++	Number       string          `json:"number,omitempty"`
++	CarrierName  string          `json:"carrier_name,omitempty"`
++	Signal       *mu300SIMSignal `json:"signal,omitempty"`
++	// This is the modem's current account, not an Android subscription or proof
++	// of a physical tray position. Do not invent sub_id/slot_index/is_embedded.
++}
++
++func mu300SIMReady(response string) bool {
++	count := 0
++	for _, line := range strings.Split(response, "\n") {
++		line = strings.TrimSpace(line)
++		if strings.HasPrefix(line, "+CPIN:") {
++			if line != "+CPIN: READY" {
++				return false
++			}
++			count++
++		}
++		if line == "ERROR" || strings.HasPrefix(line, "+CME ERROR:") {
++			return false
++		}
++	}
++	return count == 1
++}
++
++func mu300SIMStable(root string) bool {
++	for _, name := range []string{"run/mu300/sim-switching", "run/mu300/sim-active-unknown", "run/mu300/sim-sequence", "run/mu300-radio-freeze", "run/unisoc-modem-lock-apply"} {
++		if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
++			return false
++		}
++	}
++	return true
++}
++
++func (a *agent) mu300ObserveSIM(response string, err error, at time.Time, stable bool) {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	a.mu300SIMObservedAt = time.Time{}
++	if !stable {
++		a.mu300SIMSignalNotBeforeMS = at.UnixMilli()
++		a.mu300SIMGeneration++
++	}
++	if err == nil && stable && mu300SIMReady(response) {
++		a.mu300SIMObservedAt = at
++	}
++}
++
++func (a *agent) mu300HeartbeatSIMSlots() *[]mu300SIMSlot {
++	return a.mu300HeartbeatSIMSlotsAt("/", time.Now())
++}
++func (a *agent) mu300HeartbeatSIMSlotsAt(root string, now time.Time) *[]mu300SIMSlot {
++	if a.profile.Name != "mu300-openwrt" {
++		return nil
++	}
++	slots := []mu300SIMSlot{} // Explicit [] clears an old Relay roster; nil omits it.
++	stable := mu300SIMStable(root)
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if !stable {
++		a.mu300SIMSignalNotBeforeMS = now.UnixMilli()
++		a.mu300SIMGeneration++
++		a.mu300SIMObservedAt = time.Time{}
++		return &slots
++	}
++	observed := a.mu300SIMObservedAt
++	age := now.Sub(observed)
++	if observed.IsZero() || age < 0 || age >= mu300SIMRosterTTL || !a.modem.SIMInserted {
++		return &slots
++	}
++	slot := mu300SIMSlot{ID: mu300SIMAccount, Label: "MU300 当前 SIM", Default: true, DefaultVoice: true, DefaultSMS: true}
++	if a.modem.PhoneNumberStatus == "available" {
++		slot.Number = a.modem.PhoneNumber
++	}
++	slot.CarrierName = a.modem.Operator
++	// Both transports use the native observation, never heartbeat/request time.
++	if dbm := a.modem.SignalDBM; dbm != nil && a.modem.SignalObservedAtMS > 0 && a.modem.SignalObservedAtMS >= a.mu300SIMSignalNotBeforeMS && a.modem.SignalObservedAtMS <= now.UnixMilli() && now.UnixMilli()-a.modem.SignalObservedAtMS < 300000 {
++		level, valid := 0, false
++		switch a.modem.SignalSource {
++		case "csq_rssi":
++			valid = *dbm >= -113 && *dbm <= -51 && a.mu300SignalGeneration == a.mu300SIMGeneration
++			switch {
++			case *dbm >= -79:
++				level = 4
++			case *dbm >= -89:
++				level = 3
++			case *dbm >= -99:
++				level = 2
++			case *dbm >= -109:
++				level = 1
++			}
++		case "vendor_rsrp":
++			valid = *dbm >= -140 && *dbm <= -30 && a.mu300SignalGeneration == a.mu300SIMGeneration
++			// RSRP-specific display thresholds, not RSSI/CSQ thresholds.
++			switch {
++			case *dbm >= -85:
++				level = 4
++			case *dbm >= -95:
++				level = 3
++			case *dbm >= -105:
++				level = 2
++			case *dbm >= -115:
++				level = 1
++			}
++		}
++		if valid {
++			slot.Signal = &mu300SIMSignal{Level: level, ObservedAtMS: a.modem.SignalObservedAtMS}
++		}
++	}
++
++	slots = append(slots, slot)
++	return &slots
++}
++
++// Caller holds the existing call-control lock. No SIM switch and no fallback
++// to another account; a displayed roster is never authorization to skip checks.
++func (a *agent) mu300RequireCurrentSIM() error {
++	if !mu300SIMStable("/") {
++		return errors.New("selected SIM is switching or unavailable")
++	}
++	response, err := a.mu300AT("AT+CPIN?", 3*time.Second)
++	if err != nil || !mu300SIMReady(response) || !mu300SIMStable("/") {
++		return errors.New("selected SIM is absent, locked or unavailable")
++	}
++	return nil
++}
+diff --git a/module/module-agent/mu300_sim_roster_test.go b/module/module-agent/mu300_sim_roster_test.go
+new file mode 100644
+index 0000000..0cdcb7a
+--- /dev/null
++++ b/module/module-agent/mu300_sim_roster_test.go
+@@ -0,0 +1,324 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func TestMU300SIMRosterReadyUnknownAndExpiry(t *testing.T) {
++	root := t.TempDir()
++	now := time.Unix(1800000000, 0)
++	a := testMU300Calls(t, nil)
++	a.modem.SIMInserted = true
++	a.modem.PhoneNumberStatus = "available"
++	a.modem.PhoneNumber = "15550000001"
++	a.modem.Operator = "fixture carrier"
++	dbm := -73
++	a.modem.SignalDBM = &dbm
++	a.modem.SignalSource = "csq_rssi"
++	a.modem.SignalObservedAtMS = now.UnixMilli()
++	for _, tc := range []struct {
++		response      string
++		err           error
++		stable, ready bool
++	}{
++		{"+CPIN: READY\r\nOK", nil, true, true},
++		{"+CPIN: NOT READY\nOK", nil, true, false},
++		{"+CPIN: SIM PIN\nOK", nil, true, false},
++		{"+CPIN: SIM PUK\nOK", nil, true, false},
++		{"+CME ERROR: SIM not inserted", nil, true, false},
++		{"OK", nil, true, false},
++		{"+CPIN: READY\n+CPIN: SIM PIN\nOK", nil, true, false},
++		{"+CPIN: READY\n+CPIN: READY\nOK", nil, true, false},
++		{"+CPIN: READY\nERROR", nil, true, false},
++		{"+CPIN: READY\nOK", errors.New("timeout"), true, false},
++		{"+CPIN: READY\nOK", nil, false, false},
++	} {
++		a.mu300ObserveSIM(tc.response, tc.err, now, tc.stable)
++		slots := a.mu300HeartbeatSIMSlotsAt(root, now.Add(time.Second))
++		if slots == nil || (len(*slots) == 1) != tc.ready {
++			t.Fatalf("incorrect roster readiness %q", tc.response)
++		}
++		if tc.ready {
++			s := (*slots)[0]
++			if s.ID != "0" || !s.Default || !s.DefaultVoice || !s.DefaultSMS || s.Number != "15550000001" || s.CarrierName != "fixture carrier" || s.Signal == nil || s.Signal.ObservedAtMS != now.UnixMilli() || s.Signal.Level != 4 {
++				t.Fatal("slot lost native identity/metadata")
++			}
++			b, _ := json.Marshal(s)
++			var fields map[string]any
++			json.Unmarshal(b, &fields)
++			for _, key := range []string{"sub_id", "slot_index", "is_embedded"} {
++				if _, ok := fields[key]; ok {
++					t.Fatal("invented hardware metadata", key)
++				}
++			}
++		}
++	}
++	a.mu300ObserveSIM("+CPIN: READY\nOK", nil, now, true)
++	if len(*a.mu300HeartbeatSIMSlotsAt(root, now.Add(299*time.Second))) != 1 {
++		t.Fatal("fresh roster lost")
++	}
++	if len(*a.mu300HeartbeatSIMSlotsAt(root, now.Add(300*time.Second))) != 0 {
++		t.Fatal("expired roster renewed by heartbeat")
++	}
++	if len(*a.mu300HeartbeatSIMSlotsAt(root, now.Add(-time.Second))) != 0 {
++		t.Fatal("future sample accepted")
++	}
++	a.profile.Name = "android-avf"
++	if a.mu300HeartbeatSIMSlotsAt(root, now) != nil {
++		t.Fatal("changed non-MU300 heartbeat")
++	}
++}
++
++func TestMU300SIMRosterSwitchInvalidatesUntilNewObservation(t *testing.T) {
++	root := t.TempDir()
++	now := time.Now()
++	a := testMU300Calls(t, nil)
++	a.modem.SIMInserted = true
++	for _, name := range []string{"run/mu300/sim-switching", "run/mu300/sim-active-unknown", "run/mu300/sim-sequence", "run/mu300-radio-freeze", "run/unisoc-modem-lock-apply"} {
++		a.mu300ObserveSIM("+CPIN: READY\nOK", nil, now, true)
++		p := filepath.Join(root, name)
++		os.MkdirAll(filepath.Dir(p), 0700)
++		if err := os.WriteFile(p, nil, 0600); err != nil {
++			t.Fatal(err)
++		}
++		if len(*a.mu300HeartbeatSIMSlotsAt(root, now)) != 0 {
++			t.Fatal("switch guard ignored")
++		}
++		os.Remove(p)
++		if len(*a.mu300HeartbeatSIMSlotsAt(root, now)) != 0 {
++			t.Fatal("old roster revived after switch")
++		}
++	}
++	a.mu300ObserveSIM("+CPIN: READY\nOK", nil, now, true)
++	if len(*a.mu300HeartbeatSIMSlotsAt(root, now)) != 1 {
++		t.Fatal("fresh observation did not recover")
++	}
++}
++
++func TestMU300SIMRosterSignalNeverBorrowsUnverifiedVendorOrOldSIMSample(t *testing.T) {
++	root := t.TempDir()
++	now := time.Now()
++	a := testMU300Calls(t, nil)
++	a.modem.SIMInserted = true
++	a.mu300ObserveSIM("+CPIN: READY\nOK", nil, now, true)
++	a.mu300SIMSignalNotBeforeMS = now.UnixMilli()
++	for _, tc := range []struct {
++		source string
++		delta  time.Duration
++		want   bool
++	}{
++		{"csq_rssi", 0, true}, {"vendor_rsrp", 0, false}, {"csq_rssi", -time.Second, false}, {"csq_rssi", time.Second, false},
++	} {
++		n := -93
++		a.modem.SignalDBM = &n
++		a.modem.SignalSource = tc.source
++		a.mu300SignalGeneration = a.mu300SIMGeneration
++		if tc.source == "vendor_rsrp" {
++			a.mu300SignalGeneration++
++		}
++		a.modem.SignalObservedAtMS = now.Add(tc.delta).UnixMilli()
++		slots := a.mu300HeartbeatSIMSlotsAt(root, now)
++		if ((*slots)[0].Signal != nil) != tc.want {
++			t.Fatal("signal observation misattributed")
++		}
++	}
++}
++
++func TestMU300SIMRosterPollAndHTTPSHeartbeat(t *testing.T) {
++	response := "+CPIN: READY\nOK"
++	var pollErr error
++	a := testMU300Calls(t, func(cmd string, _ time.Duration) (string, error) {
++		switch cmd {
++		case "AT+CPIN?":
++			return response, pollErr
++		case "AT+CSQ":
++			return "+CSQ: 20,99\nOK", nil
++		case "AT+CEREG?":
++			return "+CEREG: 0,1\nOK", nil
++		case "AT+COPS?", "AT+CNUM":
++			return "OK", nil
++		default:
++			t.Fatal("unexpected modem command")
++			return "", nil
++		}
++	})
++	received := make(chan map[string]json.RawMessage, 4)
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var body map[string]json.RawMessage
++		if r.URL.Path != "/v1/events/heartbeat" || json.NewDecoder(r.Body).Decode(&body) != nil {
++			t.Error("invalid heartbeat")
++			w.WriteHeader(400)
++			return
++		}
++		received <- body
++		w.WriteHeader(202)
++	}))
++	defer server.Close()
++	a.push.client = server.Client()
++	if err := a.push.store(testPushRegistration(server.URL)); err != nil {
++		t.Fatal(err)
++	}
++	send := func() map[string]json.RawMessage {
++		t.Helper()
++		if err := a.push.sendHeartbeat(agentHeartbeatSnapshot{CellularState: "registered", SIMSlots: a.mu300HeartbeatSIMSlots()}); err != nil {
++			t.Fatal(err)
++		}
++		select {
++		case b := <-received:
++			return b
++		default:
++			t.Fatal("no heartbeat")
++			return nil
++		}
++	}
++	a.mu300RefreshModemWithSignal(func() *int { return nil })
++	var slots []mu300SIMSlot
++	body := send()
++	if json.Unmarshal(body["sim_slots"], &slots) != nil || len(slots) != 1 || slots[0].ID != "0" {
++		t.Fatal("poll roster missing from heartbeat")
++	}
++	// Optional fixture export lets the actual Relay sanitizer be checked offline.
++	if path := os.Getenv("AIRSIM_SIM_ROSTER_FIXTURE"); path != "" {
++		if err := os.WriteFile(path, body["sim_slots"], 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	old := a.mu300SIMObservedAt
++	send()
++	if !a.mu300SIMObservedAt.Equal(old) {
++		t.Fatal("heartbeat refreshed SIM observation")
++	}
++	pollErr = errors.New("timeout")
++	a.mu300RefreshModemWithSignal(func() *int { return nil })
++	if string(send()["sim_slots"]) != "[]" {
++		t.Fatal("failed poll did not explicitly clear stale roster")
++	}
++	a.profile.Name = "android-avf"
++	if _, ok := send()["sim_slots"]; ok {
++		t.Fatal("legacy non-MU300 field not omitted")
++	}
++}
++
++func TestMU300DialAdvertisedSIMAndUnknownAccounts(t *testing.T) {
++	for _, tc := range []struct {
++		account, cpin      string
++		queryFail, success bool
++	}{
++		{"0", "+CPIN: READY\nOK", false, true}, {"0", "+CPIN: NOT READY\nOK", false, false}, {"0", "+CPIN: SIM PIN\nOK", false, false}, {"0", "+CME ERROR: SIM not inserted", false, false}, {"0", "", true, false}, {"other", "+CPIN: READY\nOK", false, false}, {"1", "+CPIN: READY\nOK", false, false}, {"SIM 1", "+CPIN: READY\nOK", false, false},
++	} {
++		t.Run(tc.account+tc.cpin, func(t *testing.T) {
++			state := "OK"
++			dials, pins := 0, 0
++			a := testMU300Calls(t, func(cmd string, _ time.Duration) (string, error) {
++				switch cmd {
++				case "AT+CLCC":
++					return state, nil
++				case "AT+CPIN?":
++					pins++
++					if tc.queryFail {
++						return "", errors.New("timeout")
++					}
++					return tc.cpin, nil
++				case "ATD12345;":
++					dials++
++					state = "+CLCC: 1,0,2,0,0,\"12345\",129\nOK"
++					return "OK", nil
++				default:
++					t.Fatal("unexpected command")
++					return "", nil
++				}
++			})
++			for i := 0; i < 2; i++ {
++				_, err := a.mu300Dial("12345", "fixture-roster-dial", tc.account)
++				if (err == nil) != tc.success {
++					t.Fatal("selected SIM dial result", err)
++				}
++			}
++			if tc.success && (dials != 1 || pins != 1) {
++				t.Fatal("replayed dial/pin query")
++			}
++			if !tc.success && dials != 0 {
++				t.Fatal("unknown/locked SIM fell back to default dial")
++			}
++		})
++	}
++}
++
++func TestMU300CloudDialDoesNotDiscardSIMAccount(t *testing.T) {
++	for _, account := range []string{"0", "wrong"} {
++		pins, dials := 0, 0
++		a := testMU300Calls(t, func(cmd string, _ time.Duration) (string, error) {
++			switch cmd {
++			case "AT+CLCC":
++				return "OK", nil
++			case "AT+CPIN?":
++				pins++
++				return "+CPIN: SIM PIN\nOK", nil
++			default:
++				dials++
++				return "", errors.New("no write permitted")
++			}
++		})
++		if err := a.push.store(testPushRegistration("https://relay.invalid")); err != nil {
++			t.Fatal(err)
++		}
++		result := a.executeCloudCommand(cloudDeviceCommand{TargetAgentID: "android-test", CommandID: "891eae43-89f7-4baa-a21e-e15beecbe584", Type: "dial", Number: "12345", SIMAccount: account, ExpiresAt: time.Now().Add(time.Minute).Format(time.RFC3339Nano)})
++		if result.Status != "failed" || dials != 0 {
++			t.Fatal("cloud selector discarded")
++		}
++		if account == "0" && pins != 1 {
++			t.Fatal("selected SIM not checked")
++		}
++		if account == "wrong" && pins != 0 {
++			t.Fatal("unknown account touched modem")
++		}
++	}
++}
++
++func TestMU300SIMRosterInFlightPollCannotReviveAfterTransition(t *testing.T) {
++	root := t.TempDir()
++	path := filepath.Join(root, "run/mu300/sim-switching")
++	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
++		t.Fatal(err)
++	}
++	transition := true
++	var a *agent
++	a = testMU300Calls(t, func(cmd string, _ time.Duration) (string, error) {
++		switch cmd {
++		case "AT+CPIN?":
++			return "+CPIN: READY\nOK", nil
++		case "AT+COPS?":
++			if transition {
++				if err := os.WriteFile(path, nil, 0600); err != nil {
++					t.Fatal(err)
++				}
++				a.mu300HeartbeatSIMSlotsAt(root, time.Now())
++				if err := os.Remove(path); err != nil {
++					t.Fatal(err)
++				}
++			}
++			return "OK", nil
++		case "AT+CNUM", "AT+CEREG?", "AT+CSQ":
++			return "OK", nil
++		default:
++			t.Fatal("unexpected operation")
++			return "", nil
++		}
++	})
++	a.mu300RefreshModemWithSignal(func() *int { return nil })
++	if len(*a.mu300HeartbeatSIMSlotsAt(root, time.Now())) != 0 {
++		t.Fatal("pre-transition CPIN revived roster")
++	}
++	transition = false
++	a.mu300RefreshModemWithSignal(func() *int { return nil })
++	if len(*a.mu300HeartbeatSIMSlotsAt(root, time.Now())) != 1 {
++		t.Fatal("fresh post-transition CPIN not accepted")
++	}
++}
 diff --git a/module/module-agent/mu300_sms.go b/module/module-agent/mu300_sms.go
 new file mode 100644
-index 0000000..27d333f
+index 0000000..1c6a272
 --- /dev/null
 +++ b/module/module-agent/mu300_sms.go
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,462 @@
 +package main
 +
 +import (
@@ -6739,18 +7819,10 @@ index 0000000..27d333f
 +		a.mu300CallMu.Unlock()
 +		return 0, errors.New("finish calls before selecting SMS SIM; unknown call state blocks submission")
 +	}
-+	state, err := a.mu300AT("AT+CPIN?", 3*time.Second)
++	err := a.mu300RequireCurrentSIM()
 +	a.mu300CallMu.Unlock()
-+	ready := false
-+	if err == nil {
-+		for _, line := range strings.Split(state, "\n") {
-+			if strings.TrimSpace(line) == "+CPIN: READY" {
-+				ready = true
-+			}
-+		}
-+	}
-+	if !ready {
-+		return 0, errors.New("selected SIM is absent, locked or unavailable")
++	if err != nil {
++		return 0, err
 +	}
 +	return a.mu300SendSMS(strings.TrimSpace(phone), message)
 +}
@@ -9636,7 +10708,7 @@ index 0000000..cdf375f
 +	}
 +}
 diff --git a/module/module-agent/push.go b/module/module-agent/push.go
-index dabc119..d9598d6 100644
+index dabc119..0121ff4 100644
 --- a/module/module-agent/push.go
 +++ b/module/module-agent/push.go
 @@ -33,6 +33,7 @@ type pushRegistration struct {
@@ -9687,10 +10759,11 @@ index dabc119..d9598d6 100644
  	Event        string `json:"event"`
  	DeviceID     string `json:"device_id"`
  	DeviceSecret string `json:"device_secret"`
-@@ -115,32 +120,37 @@ type callStatePushEvent struct {
+@@ -115,32 +120,39 @@ type callStatePushEvent struct {
  }
  
  type agentHeartbeatSnapshot struct {
++	SIMSlots             *[]mu300SIMSlot
 +	PhoneNumber          *string // nil preserves legacy registration metadata; empty explicitly clears it
 +	Battery              *mu300BatteryReading
  	ATOK                 bool
@@ -9720,6 +10793,7 @@ index dabc119..d9598d6 100644
 -	CellularRecovery      string `json:"cellular_recovery,omitempty"`
 -	ECMCarrier            string `json:"ecm_carrier,omitempty"`
 -	SignalDBM             *int   `json:"signal_dbm,omitempty"`
++	SIMSlots              *[]mu300SIMSlot      `json:"sim_slots,omitempty"`
 +	Battery               *mu300BatteryReading `json:"battery,omitempty"`
 +	CommandRoutingVersion int                  `json:"command_routing_version"`
 +	Event                 string               `json:"event"`
@@ -9742,7 +10816,7 @@ index dabc119..d9598d6 100644
  }
  
  type pushManager struct {
-@@ -339,6 +349,15 @@ func validatePushRegistration(registration pushRegistration) error {
+@@ -339,6 +351,15 @@ func validatePushRegistration(registration pushRegistration) error {
  }
  
  func (p *pushManager) store(registration pushRegistration) error {
@@ -9758,7 +10832,7 @@ index dabc119..d9598d6 100644
  	registration.DeviceID = strings.TrimSpace(registration.DeviceID)
  	registration.BundleID = strings.TrimSpace(registration.BundleID)
  	registration.RelayURL = strings.TrimRight(strings.TrimSpace(registration.RelayURL), "/")
-@@ -441,6 +460,9 @@ func syncPushConfigDirectory(path string) error {
+@@ -441,6 +462,9 @@ func syncPushConfigDirectory(path string) error {
  }
  
  func (p *pushManager) cloudEnabledLocked() bool {
@@ -9768,7 +10842,7 @@ index dabc119..d9598d6 100644
  	if p.config.LocalMode {
  		return false
  	}
-@@ -464,17 +486,19 @@ func (p *pushManager) status() pushStatus {
+@@ -464,17 +488,19 @@ func (p *pushManager) status() pushStatus {
  	cloudEnabled := p.cloudEnabledLocked()
  	baseReady := cloudEnabled && p.config.DeviceID != "" && p.config.RelayURL != ""
  	return pushStatus{
@@ -9799,7 +10873,7 @@ index dabc119..d9598d6 100644
  	}
  }
  
-@@ -482,7 +506,11 @@ func (p *pushManager) sendRegistration() error {
+@@ -482,7 +508,11 @@ func (p *pushManager) sendRegistration() error {
  	p.mu.Lock()
  	registration := p.config
  	client := p.client
@@ -9811,7 +10885,7 @@ index dabc119..d9598d6 100644
  	if registration.CloudEnabled != nil && !*registration.CloudEnabled {
  		return nil
  	}
-@@ -501,6 +529,10 @@ func (p *pushManager) sendRegistration() error {
+@@ -501,6 +531,10 @@ func (p *pushManager) sendRegistration() error {
  }
  
  func (p *pushManager) sendIncoming(call callRecord, now time.Time) (bool, error) {
@@ -9822,7 +10896,7 @@ index dabc119..d9598d6 100644
  	if call.Direction != "incoming" || (call.State != "incoming" && call.State != "waiting") {
  		return false, nil
  	}
-@@ -522,10 +554,18 @@ func (p *pushManager) sendIncoming(call callRecord, now time.Time) (bool, error)
+@@ -522,10 +556,18 @@ func (p *pushManager) sendIncoming(call callRecord, now time.Time) (bool, error)
  		generation = p.lastGeneration
  	} else {
  		var err error
@@ -9845,7 +10919,7 @@ index dabc119..d9598d6 100644
  		}
  		secret, err = randomCallSecret()
  		if err != nil {
-@@ -601,9 +641,10 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
+@@ -601,9 +643,10 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
  	p.mu.Unlock()
  
  	payload := incomingSMSPushEvent{
@@ -9858,7 +10932,7 @@ index dabc119..d9598d6 100644
  		Timestamp: message.Timestamp.UTC().Format(time.RFC3339Nano),
  	}
  	err := p.postJSON(client, registration.RelayURL+"/v1/events/sms", payload)
-@@ -626,8 +667,8 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
+@@ -626,8 +669,8 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
  	return true, nil
  }
  
@@ -9869,7 +10943,7 @@ index dabc119..d9598d6 100644
  		(owner != "watch" && owner != "iphone") ||
  		(phase != "active" && phase != "ended") {
  		return errors.New("通话所有权事件无效")
-@@ -636,7 +677,6 @@ func (p *pushManager) sendCallOwner(callID, callUUID, owner, phase string) error
+@@ -636,7 +679,6 @@ func (p *pushManager) sendCallOwner(callID, callUUID, owner, phase string) error
  	registration := p.config
  	client := p.client
  	cloudEnabled := p.cloudEnabledLocked()
@@ -9877,32 +10951,86 @@ index dabc119..d9598d6 100644
  	p.mu.Unlock()
  	if !cloudEnabled || registration.RelayURL == "" || registration.AlertToken == "" {
  		return nil
-@@ -698,17 +738,22 @@ func (p *pushManager) sendHeartbeat(snapshot agentHeartbeatSnapshot) error {
+@@ -686,6 +728,9 @@ func validCallLifecyclePhase(phase string) bool {
+ }
+ 
+ func (p *pushManager) sendHeartbeat(snapshot agentHeartbeatSnapshot) error {
++	return p.sendHeartbeatContext(context.Background(), snapshot, false)
++}
++func (p *pushManager) sendHeartbeatContext(ctx context.Context, snapshot agentHeartbeatSnapshot, strict bool) error {
+ 	if snapshot.CellularState != "registered" && snapshot.CellularState != "searching" &&
+ 		snapshot.CellularState != "denied" && snapshot.CellularState != "unregistered" {
+ 		return errors.New("蜂窝心跳状态无效")
+@@ -696,20 +741,31 @@ func (p *pushManager) sendHeartbeat(snapshot agentHeartbeatSnapshot) error {
+ 	cloudEnabled := p.cloudEnabledLocked()
+ 	p.mu.Unlock()
  	if !cloudEnabled || registration.RelayURL == "" {
++		if strict {
++			return errMU300HeartbeatNotReady
++		}
  		return nil
  	}
+-	return p.postJSON(client, registration.RelayURL+"/v1/events/heartbeat", agentHeartbeatEvent{
++	if strict && (registration.DeviceID == "" || registration.DeviceSecret == "" || !validCommandAgentID(registration.AndroidAgentID)) {
++		return errMU300HeartbeatNotReady
++	}
 +	number := snapshot.PhoneNumber
 +	if number == nil && registration.AndroidPhoneNumber != "" {
 +		legacy := registration.AndroidPhoneNumber
 +		number = &legacy
 +	}
- 	return p.postJSON(client, registration.RelayURL+"/v1/events/heartbeat", agentHeartbeatEvent{
++	return p.postJSONResponseContext(ctx, client, registration.RelayURL+"/v1/events/heartbeat", agentHeartbeatEvent{
  		CommandRoutingVersion: 1,
  		Event:                 "agent_heartbeat", DeviceID: registration.DeviceID,
  		DeviceSecret: registration.DeviceSecret, AgentVersion: agentVersion,
  		AgentID: registration.AndroidAgentID, AgentKind: registration.AndroidAgentKind,
  		DeviceName: registration.AndroidDeviceName, Manufacturer: registration.AndroidManufacturer,
 -		Model: registration.AndroidModel, PhoneNumber: registration.AndroidPhoneNumber,
-+		Model: registration.AndroidModel, PhoneNumber: number,
++		Model: registration.AndroidModel, PhoneNumber: number, SIMSlots: snapshot.SIMSlots,
  		ATOK: snapshot.ATOK, CellularState: snapshot.CellularState,
  		CellularRegistration: snapshot.CellularRegistration,
  		CellularRecovery:     snapshot.CellularRecovery, ECMCarrier: snapshot.ECMCarrier,
 -		SignalDBM: snapshot.SignalDBM,
+-	})
 +		SignalDBM: snapshot.SignalDBM, SignalObservedAtMS: snapshot.SignalObservedAtMS, Battery: snapshot.Battery,
- 	})
++	}, nil)
  }
  
-@@ -925,7 +970,7 @@ func (a *agent) scheduleIncomingPush(callID string) {
+ func (p *pushManager) commandRegistration() (pushRegistration, bool) {
+@@ -784,11 +840,14 @@ func (p *pushManager) postJSON(client *http.Client, endpoint string, value any)
+ }
+ 
+ func (p *pushManager) postJSONResponse(client *http.Client, endpoint string, value, output any) error {
++	return p.postJSONResponseContext(context.Background(), client, endpoint, value, output)
++}
++func (p *pushManager) postJSONResponseContext(ctx context.Context, client *http.Client, endpoint string, value, output any) error {
+ 	body, err := json.Marshal(value)
+ 	if err != nil {
+ 		return err
+ 	}
+-	request, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
++	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -891,6 +950,16 @@ func (a *agent) syncPushRegistration() {
+ 			time.Sleep(time.Duration(1<<attempt) * time.Second)
+ 		}
+ 		if err := a.push.sendRegistration(); err == nil {
++			if a.profile.Name == "mu300-openwrt" {
++				if _, ready := a.push.commandRegistration(); ready {
++					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
++					heartbeatErr := a.push.sendHeartbeatContext(ctx, a.heartbeatSnapshot(), true)
++					cancel()
++					if heartbeatErr != nil {
++						a.debug.add("cloud", "heartbeat", "注册后心跳未确认", "", nil)
++					}
++				}
++			}
+ 			if syncErr := a.syncCloudCommandsOnce(); syncErr != nil {
+ 				a.debug.add("cloud-command", "pull_failed", "注册后拉取待处理命令失败", syncErr.Error(), nil)
+ 			}
+@@ -925,7 +994,7 @@ func (a *agent) scheduleIncomingPush(callID string) {
  			if attempt > 0 {
  				time.Sleep(time.Duration(1<<attempt) * time.Second)
  			}

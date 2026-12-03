@@ -93,3 +93,16 @@ test('failed switch save restores last confirmed policy and waits for a fresh st
  t.updates({ok:true,policy:{automatic:false,previews:true},cache:{},busy:false});await t.poll();
  assert.equal(automatic.checked,false);assert.equal(automatic.disabled,false);assert.equal(t.requests.length,1);
 });
+
+test('heartbeat is manual, cloud-only, deduplicated and requires confirmed acceptance',async()=>{
+ const online={running:true,mode:'cloud',agent:{reachable:true},relay:{cloud_enabled:true}};
+ const t=setup(online);assert.equal(t.requests.length,0);assert.equal(t.button('立即发送心跳').disabled,false);
+ t.reply({ok:true});await Promise.all([t.button('立即发送心跳').attrs.click(),t.button('立即发送心跳').attrs.click()]);
+ assert.deepEqual(t.requests,[{method:'heartbeat_send',args:[]}]);assert.ok(t.nodes.some(n=>n.textContent==='Relay 已接受心跳，请回到 AirSIM 刷新云端自检。'));
+ t.reply({ok:false,error:'Relay 拒绝'});await t.button('立即发送心跳').attrs.click();assert.ok(t.nodes.some(n=>n.textContent==='Relay 拒绝'));
+ t.state({...online,mode:'local'});await t.poll();assert.equal(t.button('立即发送心跳').disabled,true);
+ const before=t.requests.length;await t.button('立即发送心跳').attrs.click();assert.equal(t.requests.length,before);
+ t.state(stopped());await t.poll();assert.equal(t.button('立即发送心跳').disabled,true);
+ const acl=JSON.parse(readFileSync(new URL('../packaging/openwrt/root/usr/share/rpcd/acl.d/luci-app-airsim.json',import.meta.url),'utf8'))['luci-app-airsim'];
+ assert.ok(acl.write.ubus.airsim.includes('heartbeat_send'));assert.ok(!acl.read.ubus.airsim.includes('heartbeat_send'));
+});

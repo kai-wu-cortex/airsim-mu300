@@ -226,6 +226,7 @@ func main() {
 	admin.HandleFunc("/pair/start", d.startPair)
 	admin.HandleFunc("/pair/cancel", d.cancelPair)
 	admin.HandleFunc("/number/refresh", d.refreshNumber)
+	admin.HandleFunc("/cloud/heartbeat", d.sendHeartbeat)
 	admin.HandleFunc("/call/action", d.callAction)
 	public := http.NewServeMux()
 	public.HandleFunc("/pair/v1/info", d.pairInfo)

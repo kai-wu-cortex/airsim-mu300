@@ -6,6 +6,7 @@
 'require poll';
 
 var getStatus = rpc.declare({ object: 'airsim', method: 'status', expect: {} });
+var sendHeartbeat = rpc.declare({ object: 'airsim', method: 'heartbeat_send', expect: {}, reject: true, nobatch: true });
 var callAction = rpc.declare({ object: 'airsim', method: 'call_action', params: ['action', 'number', 'call_id', 'operation_id'], expect: {}, reject: true, nobatch: true });
 var actions = {};
 ['start', 'stop', 'pair_start', 'pair_cancel', 'number_refresh'].forEach(function(name) {
@@ -17,7 +18,7 @@ return baseclass.extend({
  render: function(data, embedded) {
   var current = data || {}, pending = '', previousVersion = '', callOptions = '', dialAttempt = null;
   var root, nodes = {}, buttons = {};
-  var pairSnapshot = null, pairDeadline = 0;
+  var pairSnapshot = null, pairDeadline = 0, heartbeatPending = false;
   function pairingRemaining(s) {
    if (!s.pairing) { pairSnapshot = null; pairDeadline = 0; return 0; }
    // Device and browser wall clocks can differ by hours. Anchor the server's
@@ -97,7 +98,9 @@ return baseclass.extend({
    set('call', s.call_active ? '通话进行中' : online ? '待机' : '—');
    set('audio', setupBlocked ? s.audio_setup === 'reboot_required' ? '需重启完成准备' : '尚未准备完成' : s.audio_available ? '已识别' : '等待检测');
    set('address', s.lan_ip || '—');
-   set('relay', relay.last_error ? '连接暂时异常' : relay.configured ? '已配置' : '尚未配置');
+   set('relay', s.mode === 'local' ? '仅局域网' : relay.last_error ? '连接暂时异常' : relay.command_connected ? '云端已连接' : relay.configured ? '已配置' : '尚未配置');
+   buttons.heartbeat.disabled = heartbeatPending || !!pending || !s.running || !s.agent || !s.agent.reachable || s.mode !== 'cloud' || relay.cloud_enabled !== true || !!relay.management_blocked;
+   buttons.heartbeat.textContent = heartbeatPending ? '正在发送心跳…' : '立即发送心跳';
    set('frames', audio.uplink_frames != null ? audio.uplink_frames + ' / ' + audio.downlink_frames : '—');
    set('audioError', audio.last_error === 'EOF' || !audio.last_error ? '无' : audio.last_error);
    set('relayError', relay.last_error || '暂无错误记录');
@@ -120,6 +123,17 @@ return baseclass.extend({
    nodes.code.className = 'as-code' + (paired ? ' is-active' : '');
    syncCalls(s);
    root && root.setAttribute('aria-busy', pending ? 'true' : 'false');
+  }
+  async function heartbeat() {
+   if (heartbeatPending || buttons.heartbeat.disabled) return;
+   heartbeatPending = true; refresh(current);
+   set('heartbeatResult', '正在向 AirSIM Relay 发送 U30 状态…');
+   try {
+    var result = await sendHeartbeat();
+    if (!result || result.ok !== true) throw Error(result && result.error || '发送结果未确认，请刷新自检。');
+    set('heartbeatResult', 'Relay 已接受心跳，请在 AirSIM 中刷新云端自检。');
+   } catch (err) { set('heartbeatResult', err.message || '发送结果未确认，不会自动重试。'); }
+   finally { heartbeatPending = false; refresh(current); }
   }
   async function waitFor(predicate, timeout) {
    var deadline = Date.now() + timeout;
@@ -188,6 +202,8 @@ return baseclass.extend({
   nodes.callFeedback = E('div', { 'class': 'as-feedback', 'role': 'status', 'aria-live': 'polite', 'hidden': true }, [text('callFeedbackTitle', 'strong'), text('callFeedbackDescription', 'p')]);
   nodes.dialNumber = E('input', { id: 'as-dial-number', type: 'tel', inputmode: 'tel', autocomplete: 'off', maxlength: 32, placeholder: '输入电话号码', 'class': 'as-dial-input', 'aria-describedby': 'as-dial-help', input: function() { syncCalls(current); }, keydown: function(event) { if (event.key === 'Enter') { event.preventDefault(); runCall('dial'); } } });
   nodes.callSelect = E('select', { id: 'as-call-select', 'class': 'as-call-select', change: function() { syncCalls(current); } }, [E('option', { value: '' }, '当前没有通话')]);
+  buttons.heartbeat = E('button', {type:'button', 'class':'as-button as-secondary', click:heartbeat}, '立即发送心跳');
+  nodes.heartbeatResult = E('p', {'class':'as-caption', role:'status', 'aria-live':'polite'}, '由 U30 上报云端状态，供 AirSIM 自检读取；需已启用云端并完成配对。');
   root = E('div', { 'class': 'as-root' }, [
    E('link', { 'rel': 'stylesheet', 'href': L.resource('view/airsim/overview.css') }),
    E('header', { 'class': 'as-header' }, [E('div', {}, [E('div', { 'class': 'as-eyebrow' }, 'AirSIM · 电话网关'), E('h2', {}, '这台 U30，先在这一页看清楚。'), E('p', {}, '运行状态、启动电话网关与配对客户端。联网、短信、维护、蓝牙和音频各自一页。')]), text('version', 'span', 'as-version')]),
@@ -195,8 +211,9 @@ return baseclass.extend({
     E('section', { 'class': 'as-card as-status', 'aria-label': '设备状态' }, [
      E('div', { 'class': 'as-card-heading' }, [E('h3', {}, '设备状态'), text('live', 'span', 'as-pill')]),
      E('div', { 'class': 'as-number-block' }, [E('span', { 'class': 'as-label' }, 'SIM 本机号码'), text('number', 'div', 'as-number'), text('numberHint', 'p', 'as-caption')]),
-     E('dl', { 'class': 'as-status-list' }, [row('SIM 卡', 'sim'), row('移动网络', 'network'), row('运营商', 'operator'), row('信号强度', 'signal'), row('当前通话', 'call'), row('音频设备', 'audio'), row('设备地址', 'address')]),
-     E('details', { 'class': 'as-details' }, [E('summary', {}, '连接与诊断'), E('dl', {}, [row('云端 Relay', 'relay'), row('上行 / 下行帧', 'frames'), row('最近音频错误', 'audioError')]), text('relayError', 'p', 'as-technical')]),
+     E('dl', { 'class': 'as-status-list' }, [row('SIM 卡', 'sim'), row('移动网络', 'network'), row('运营商', 'operator'), row('信号强度', 'signal'), row('当前通话', 'call'), row('音频设备', 'audio'), row('设备地址', 'address'), row('云端 Relay', 'relay')]),
+     E('div', {'class':'as-buttons'}, [buttons.heartbeat]), nodes.heartbeatResult,
+     E('details', { 'class': 'as-details' }, [E('summary', {}, '连接与诊断'), E('dl', {}, [row('上行 / 下行帧', 'frames'), row('最近音频错误', 'audioError')]), text('relayError', 'p', 'as-technical')]),
      text('updated', 'p', 'as-updated')
     ]),
     E('div', { 'class': 'as-actions' }, [
@@ -233,7 +250,7 @@ return baseclass.extend({
   var disposed = false;
   var refreshPoll = function() {
    if (disposed || pending) return Promise.resolve();
-   return getStatus().then(refresh).catch(function() { current = Object.assign({}, current, { calls: { available: false, error: '状态更新失败，通话操作已暂停' } }); syncCalls(current); message('error', '状态更新失败', '无法连接设备，请检查网络。'); });
+   return getStatus().then(refresh).catch(function() { current = Object.assign({}, current, { calls: { available: false, error: '状态更新失败，通话操作已暂停' } }); syncCalls(current); buttons.heartbeat.disabled = true; message('error', '状态更新失败', '无法连接设备，请检查网络。'); });
   };
   poll.add(refreshPoll, 3);
   root.airsimDispose = function() { disposed = true; poll.remove(refreshPoll); };

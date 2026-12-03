@@ -31,7 +31,8 @@
           "stop",
           "call_action",
           "device_write",
-          "sms_send"
+          "sms_send",
+          "heartbeat_send"
         ],
         "mu300dash": [
           "sms_list",

@@ -166,3 +166,9 @@ func TestSecretValidationAndUnlimitedSavedClients(t *testing.T) {
 		t.Fatal("invalid durable key accepted")
 	}
 }
+
+func TestManualHeartbeatNotExposedToLANClients(t *testing.T) {
+	if allowed("POST", "/api/push/heartbeat") || allowed("POST", "/cloud/heartbeat") {
+		t.Fatal("management mutation exposed through LAN gateway")
+	}
+}
