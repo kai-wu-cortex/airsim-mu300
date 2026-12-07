@@ -10708,7 +10708,7 @@ index 0000000..cdf375f
 +	}
 +}
 diff --git a/module/module-agent/push.go b/module/module-agent/push.go
-index dabc119..0121ff4 100644
+index dabc119..bb3127b 100644
 --- a/module/module-agent/push.go
 +++ b/module/module-agent/push.go
 @@ -33,6 +33,7 @@ type pushRegistration struct {
@@ -10997,7 +10997,7 @@ index dabc119..0121ff4 100644
  }
  
  func (p *pushManager) commandRegistration() (pushRegistration, bool) {
-@@ -784,11 +840,14 @@ func (p *pushManager) postJSON(client *http.Client, endpoint string, value any)
+@@ -784,17 +840,24 @@ func (p *pushManager) postJSON(client *http.Client, endpoint string, value any)
  }
  
  func (p *pushManager) postJSONResponse(client *http.Client, endpoint string, value, output any) error {
@@ -11013,7 +11013,18 @@ index dabc119..0121ff4 100644
  	if err != nil {
  		return err
  	}
-@@ -891,6 +950,16 @@ func (a *agent) syncPushRegistration() {
+ 	request.Header.Set("Content-Type", "application/json")
+ 	request.Header.Set("User-Agent", "AirSIM-QDC507/"+agentVersion)
+-	response, err := client.Do(request)
++	// Relay requests carry device credentials; redirects must not forward them.
++	// Copy the client so concurrent users retain their own policy and timeout.
++	guardedClient := *client
++	guardedClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	response, err := guardedClient.Do(request)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -891,6 +954,16 @@ func (a *agent) syncPushRegistration() {
  			time.Sleep(time.Duration(1<<attempt) * time.Second)
  		}
  		if err := a.push.sendRegistration(); err == nil {
@@ -11030,7 +11041,7 @@ index dabc119..0121ff4 100644
  			if syncErr := a.syncCloudCommandsOnce(); syncErr != nil {
  				a.debug.add("cloud-command", "pull_failed", "注册后拉取待处理命令失败", syncErr.Error(), nil)
  			}
-@@ -925,7 +994,7 @@ func (a *agent) scheduleIncomingPush(callID string) {
+@@ -925,7 +998,7 @@ func (a *agent) scheduleIncomingPush(callID string) {
  			if attempt > 0 {
  				time.Sleep(time.Duration(1<<attempt) * time.Second)
  			}
@@ -11497,3 +11508,345 @@ index feb238d..078029f 100644
  		return err
  	}
  	connection, err := dial("tcp", endpoint)
+diff --git a/module/module-agent/mu300_sms_content_test.go b/module/module-agent/mu300_sms_content_test.go
+new file mode 100644
+index 0000000..79a9598
+--- /dev/null
++++ b/module/module-agent/mu300_sms_content_test.go
+@@ -0,0 +1,191 @@
++package main
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"testing"
++	"time"
++)
++
++// All text is synthetic. MU300 has no Android notification fallback: even an
++// exact OEM placeholder is real content when supplied by its native SMS source.
++func contentSMSFixture(t *testing.T, source, body string) (*agent, string, []byte) {
++	t.Helper()
++	var a *agent
++	var path string
++	switch source {
++	case "native":
++		a = smsFixture(t)
++		path = writeSMSFixture(t, a, "000001", "mt", body)
++	case "compat":
++		var snapshot mu300SMSCompatSnapshot
++		a, path, snapshot = compatSMSFixture(t)
++		snapshot.Messages[0].Body, snapshot.Messages[0].Length = body, len(body)
++		putCompatSMS(t, path, snapshot)
++	case "native_json":
++		a, path = nativeJSONFixture(t)
++		var inbox map[string]any
++		if err := json.Unmarshal([]byte(mu300NativeJSONFixture), &inbox); err != nil {
++			t.Fatal(err)
++		}
++		inbox["messages"].([]any)[0].(map[string]any)["text"] = body
++		data, err := json.Marshal(inbox)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err = os.WriteFile(path, data, 0600); err != nil {
++			t.Fatal(err)
++		}
++	default:
++		t.Fatal("unknown fixture source")
++	}
++	a.callControlCommand = func(string, time.Duration) (string, error) { t.Error("inbox scan touched modem"); return "", nil }
++	before, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return a, path, before
++}
++
++func inboxContents(t *testing.T, a *agent, status int) []smsMessage {
++	t.Helper()
++	w := httptest.NewRecorder()
++	a.smsList(w, httptest.NewRequest(http.MethodGet, "/api/sms", nil))
++	if w.Code != status {
++		t.Fatalf("HTTP status %d, want %d", w.Code, status)
++	}
++	if status != http.StatusOK {
++		return nil
++	}
++	var messages []smsMessage
++	if err := json.Unmarshal(w.Body.Bytes(), &messages); err != nil {
++		t.Fatal(err)
++	}
++	return messages
++}
++
++func TestMU300NativeContentNeverUsesNotificationRedaction(t *testing.T) {
++	bodies := []struct{ name, value string }{
++		{"placeholder-text", "收到敏感短信"},
++		{"english-placeholder", "Sensitive notification content hidden"},
++		{"otp", "测试银行验证码 123456，请勿泄露敏感信息"},
++		{"whitespace-and-unicode", "  完整正文🧪\n第二行\t\n"},
++		{"full-body", strings.Repeat("完整短信内容。", 100)},
++	}
++	for _, source := range []string{"native", "native_json", "compat"} {
++		for _, body := range bodies {
++			t.Run(source+"/"+body.name, func(t *testing.T) {
++				a, path, before := contentSMSFixture(t, source, body.value)
++				a.mu300RefreshSMS()
++				got := inboxContents(t, a, http.StatusOK)
++				if len(got) != 1 || got[0].Content != body.value {
++					t.Fatal("original body was replaced, trimmed or truncated")
++				}
++				id := got[0].DeliveryID
++				for n := 0; n < 3; n++ {
++					a.mu300RefreshSMS()
++				}
++				got = inboxContents(t, a, http.StatusOK)
++				if len(got) != 1 || got[0].DeliveryID != id {
++					t.Fatal("rescan changed identity or duplicated delivery")
++				}
++				if n, err := a.mu300AckSMS([]string{id}); err != nil || n != 1 {
++					t.Fatal("ack failed", err)
++				}
++				restarted := smsFixture(t)
++				restarted.mu300SMS.poolRoot, restarted.mu300SMS.pool, restarted.mu300SMS.state = a.mu300SMS.poolRoot, a.mu300SMS.pool, a.mu300SMS.state
++				restarted.mu300RefreshSMS()
++				if len(inboxContents(t, restarted, http.StatusOK)) != 0 {
++					t.Fatal("restart redelivered acknowledged SMS")
++				}
++				after, err := os.ReadFile(path)
++				if err != nil || string(after) != string(before) {
++					t.Fatal("reader or ack modified native source")
++				}
++			})
++		}
++	}
++}
++
++func TestMU300ContentFailureThenRescanPreservesDelivery(t *testing.T) {
++	for _, source := range []string{"native", "native_json", "compat"} {
++		for _, damage := range []string{"truncated", "empty-body"} {
++			t.Run(source+"/"+damage, func(t *testing.T) {
++				a, path, complete := contentSMSFixture(t, source, "收到敏感短信\n完整测试正文")
++				a.mu300RefreshSMS()
++				id := inboxContents(t, a, http.StatusOK)[0].DeliveryID
++				broken := complete[:len(complete)/2]
++				if damage == "empty-body" {
++					if source == "native" {
++						path = writeSMSFixture(t, a, "000001", "mt", "")
++						var err error
++						broken, err = os.ReadFile(path)
++						if err != nil {
++							t.Fatal(err)
++						}
++					} else {
++						var inbox map[string]any
++						if err := json.Unmarshal(complete, &inbox); err != nil {
++							t.Fatal(err)
++						}
++						msg := inbox["messages"].([]any)[0].(map[string]any)
++						if source == "native_json" {
++							msg["text"] = ""
++						} else {
++							msg["body"] = ""
++							msg["length"] = 0
++						}
++						var err error
++						broken, err = json.Marshal(inbox)
++						if err != nil {
++							t.Fatal(err)
++						}
++					}
++				}
++				if err := os.WriteFile(path, broken, 0600); err != nil {
++					t.Fatal(err)
++				}
++				for n := 0; n < 3; n++ {
++					a.mu300RefreshSMS()
++				}
++				inboxContents(t, a, http.StatusServiceUnavailable)
++				if len(a.messages) != 1 || a.messages[0].Message.DeliveryID != id || !a.mu300SMS.seen[id] {
++					t.Fatal("failed scan discarded pending SMS or dedup state")
++				}
++				if err := os.WriteFile(path+".ready", complete, 0600); err != nil {
++					t.Fatal(err)
++				}
++				if err := os.Rename(path+".ready", path); err != nil {
++					t.Fatal(err)
++				}
++				a.mu300RefreshSMS()
++				got := inboxContents(t, a, http.StatusOK)
++				if len(got) != 1 || got[0].DeliveryID != id || got[0].Content != "收到敏感短信\n完整测试正文" {
++					t.Fatal("complete rescan failed to recover original message")
++				}
++			})
++		}
++	}
++}
++
++func TestMU300NativeSameBodyIsNotNotificationDedupKey(t *testing.T) {
++	a := smsFixture(t)
++	writeSMSFixture(t, a, "000001", "mt", "收到敏感短信")
++	writeSMSFixture(t, a, "000002", "mt", "收到敏感短信")
++	a.mu300RefreshSMS()
++	got := inboxContents(t, a, http.StatusOK)
++	if len(got) != 2 || got[0].DeliveryID == got[1].DeliveryID {
++		t.Fatal("two native messages with identical content were merged")
++	}
++	if _, err := a.mu300AckSMS([]string{got[0].DeliveryID}); err != nil {
++		t.Fatal(err)
++	}
++	a.mu300RefreshSMS()
++	remaining := inboxContents(t, a, http.StatusOK)
++	if len(remaining) != 1 || remaining[0].DeliveryID != got[1].DeliveryID {
++		t.Fatal("ack suppressed a separate native message")
++	}
++}
+diff --git a/module/module-agent/mu300_relay_redirect_test.go b/module/module-agent/mu300_relay_redirect_test.go
+new file mode 100644
+index 0000000..dd9404f
+--- /dev/null
++++ b/module/module-agent/mu300_relay_redirect_test.go
+@@ -0,0 +1,139 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// Relay bodies contain pairing secrets and must never be replayed to a Location
++// supplied by a proxy or stale endpoint, even when the target uses valid TLS.
++func TestMU300RelayPOSTDoesNotFollowRedirects(t *testing.T) {
++	for _, status := range []int{301, 302, 303, 307, 308} {
++		t.Run(strconv.Itoa(status), func(t *testing.T) {
++			var forwarded, redirectPolicy atomic.Int32
++			destination := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				forwarded.Add(1)
++				w.WriteHeader(http.StatusNoContent)
++			}))
++			defer destination.Close()
++			origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Location", destination.URL+"/collect")
++				w.Header().Set("Retry-After", "7")
++				w.WriteHeader(status)
++			}))
++			defer origin.Close()
++			client := origin.Client()
++			client.CheckRedirect = func(*http.Request, []*http.Request) error {
++				redirectPolicy.Add(1)
++				return nil
++			}
++			p := &pushManager{}
++			err := p.postJSONResponseContext(context.Background(), client, origin.URL, map[string]string{"device_secret": "synthetic-test-only"}, nil)
++			var responseErr *relayCommandHTTPError
++			if !errors.As(err, &responseErr) || responseErr.Status != status || responseErr.RetryAfter != 7*time.Second {
++				t.Errorf("redirect must be returned as structured HTTP error: %v", err)
++			}
++			if forwarded.Load() != 0 || redirectPolicy.Load() != 0 {
++				t.Errorf("redirect escaped endpoint boundary: forwarded=%d policy=%d", forwarded.Load(), redirectPolicy.Load())
++			}
++			// The guard must copy the client, not alter its shared redirect policy.
++			if client.CheckRedirect == nil {
++				t.Fatal("shared client policy removed")
++			}
++			before := redirectPolicy.Load()
++			_ = client.CheckRedirect(nil, nil)
++			if redirectPolicy.Load() != before+1 {
++				t.Fatal("shared client redirect policy changed")
++			}
++		})
++	}
++}
++
++func TestMU300RelayPOSTDirectResponseAndErrors(t *testing.T) {
++	for _, status := range []int{200, 401, 429, 503} {
++		t.Run(strconv.Itoa(status), func(t *testing.T) {
++			var requests atomic.Int32
++			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				requests.Add(1)
++				var body map[string]string
++				if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(r.Body).Decode(&body) != nil || body["probe"] != "fixture" {
++					t.Error("direct request changed")
++				}
++				w.Header().Set("Retry-After", "3")
++				w.WriteHeader(status)
++				_, _ = w.Write([]byte(`{"accepted":true}`))
++			}))
++			defer server.Close()
++			var result struct {
++				Accepted bool `json:"accepted"`
++			}
++			p := &pushManager{}
++			err := p.postJSONResponseContext(context.Background(), server.Client(), server.URL, map[string]string{"probe": "fixture"}, &result)
++			if status == 200 {
++				if err != nil || !result.Accepted {
++					t.Fatalf("direct success lost: %v", err)
++				}
++			} else {
++				var responseErr *relayCommandHTTPError
++				if !errors.As(err, &responseErr) || responseErr.Status != status || responseErr.RetryAfter != 3*time.Second {
++					t.Fatalf("HTTP status lost: %v", err)
++				}
++			}
++			if requests.Load() != 1 {
++				t.Fatal("unexpected retry")
++			}
++		})
++	}
++}
++
++func TestMU300RelayPOSTPreservesCancellationAndClientTimeout(t *testing.T) {
++	for _, kind := range []string{"canceled", "deadline", "client-timeout"} {
++		t.Run(kind, func(t *testing.T) {
++			var requests atomic.Int32
++			release := make(chan struct{})
++			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				requests.Add(1)
++				select {
++				case <-r.Context().Done():
++				case <-release:
++				}
++			}))
++			defer server.Close()
++			defer close(release)
++			client := server.Client()
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			if kind == "canceled" {
++				cancel()
++			} else if kind == "deadline" {
++				var deadlineCancel context.CancelFunc
++				ctx, deadlineCancel = context.WithTimeout(ctx, 50*time.Millisecond)
++				defer deadlineCancel()
++			} else {
++				client.Timeout = 50 * time.Millisecond
++			}
++			p := &pushManager{}
++			err := p.postJSONResponseContext(ctx, client, server.URL, struct{}{}, nil)
++			expected := context.DeadlineExceeded
++			if kind == "canceled" {
++				expected = context.Canceled
++			}
++			if !errors.Is(err, expected) {
++				t.Fatalf("lost cancellation: %v", err)
++			}
++			if requests.Load() > 1 || kind == "canceled" && requests.Load() != 0 {
++				t.Fatal("unexpected request or retry")
++			}
++			if kind == "client-timeout" && client.Timeout != 50*time.Millisecond {
++				t.Fatal("shared timeout changed")
++			}
++		})
++	}
++}
