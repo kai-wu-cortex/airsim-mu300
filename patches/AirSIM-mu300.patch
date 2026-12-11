@@ -7360,10 +7360,10 @@ index 0000000..0cdcb7a
 +}
 diff --git a/module/module-agent/mu300_sms.go b/module/module-agent/mu300_sms.go
 new file mode 100644
-index 0000000..1c6a272
+index 0000000..763dcea
 --- /dev/null
 +++ b/module/module-agent/mu300_sms.go
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,541 @@
 +package main
 +
 +import (
@@ -7375,6 +7375,7 @@ index 0000000..1c6a272
 +	"errors"
 +	"fmt"
 +	"io"
++	"log"
 +	"net/http"
 +	"os"
 +	"path/filepath"
@@ -7384,6 +7385,8 @@ index 0000000..1c6a272
 +	"strings"
 +	"sync"
 +	"time"
++	"unicode"
++	"unicode/utf16"
 +	"unicode/utf8"
 +)
 +
@@ -7396,6 +7399,7 @@ index 0000000..1c6a272
 +	poolRoot, source            string
 +	lastSuccess, compatCaptured int64
 +	seen                        map[string]bool
++	skipped                     map[string]bool // pool entries already logged as unreadable
 +	initialized                 bool
 +	runSend                     func(context.Context, string) (string, error)
 +}
@@ -7432,10 +7436,33 @@ index 0000000..1c6a272
 +	return b, nil
 +}
 +
++// joinSurrogates rewrites each UTF-8-encoded surrogate pair (CESU-8: ED A0..AF xx
++// ED B0..BF xx) as the single character it stands for. Other bytes are kept.
++func joinSurrogates(s string) string {
++	continuation := func(c byte) bool { return c&0xC0 == 0x80 }
++	var out []byte
++	done := 0
++	for i := 0; i+6 <= len(s); i++ {
++		if s[i] != 0xED || s[i+1]&0xF0 != 0xA0 || !continuation(s[i+2]) ||
++			s[i+3] != 0xED || s[i+4]&0xF0 != 0xB0 || !continuation(s[i+5]) {
++			continue
++		}
++		high := 0xD000 | rune(s[i+1]&0x3F)<<6 | rune(s[i+2]&0x3F)
++		low := 0xD000 | rune(s[i+4]&0x3F)<<6 | rune(s[i+5]&0x3F)
++		out = utf8.AppendRune(append(out, s[done:i]...), utf16.DecodeRune(high, low))
++		done = i + 6
++		i += 5
++	}
++	if done == 0 {
++		return s
++	}
++	return string(append(out, s[done:]...))
++}
++
 +func parseMU300PoolMessage(name string, data []byte) (storedSMS, bool, error) {
 +	bad := errors.New("invalid native SMS pool entry")
 +	header, body, ok := bytes.Cut(data, []byte("\n\n"))
-+	if !ok || !utf8.Valid(data) {
++	if !ok {
 +		return storedSMS{}, false, bad
 +	}
 +	h := map[string]string{}
@@ -7465,11 +7492,49 @@ index 0000000..1c6a272
 +	// epoch instead of interpreting the sender's wall clock as UTC.
 +	identity, _ := json.Marshal([]string{name, h["from"], h["scts"], h["received"], content})
 +	digest := sha256.Sum256(identity)
-+	message := smsMessage{SIMSlot: "SIM 1", Sender: h["from"], Content: content, Timestamp: time.Unix(stamp, 0).UTC(), DeliveryID: "mu300-" + hex.EncodeToString(digest[:])}
++	// The firmware stores an emoji as two separately encoded UTF-16 surrogates,
++	// which is invalid UTF-8. Join them, and replace any other bad bytes rather
++	// than losing the message. identity is unchanged for valid text.
++	content = strings.ToValidUTF8(joinSurrogates(content), "\uFFFD")
++	sender := strings.ToValidUTF8(h["from"], "\uFFFD")
++	message := smsMessage{SIMSlot: "SIM 1", Sender: sender, Content: content, Timestamp: time.Unix(stamp, 0).UTC(), DeliveryID: "mu300-" + hex.EncodeToString(digest[:])}
 +	if code := verificationCodePattern.FindStringSubmatch(content); len(code) > 1 {
 +		message.Code = code[1]
 +	}
 +	return storedSMS{Memory: "MU300_POOL", Message: message}, true, nil
++}
++
++// unreadableSMSNotice stands in for a pool entry that cannot be parsed, with
++// whatever sender and time can still be read from it. The same file always gives
++// the same delivery ID, so acknowledging the notice dismisses it for good.
++// Outgoing entries get none: nothing was waiting to be received.
++func unreadableSMSNotice(name string, data []byte, written time.Time) (storedSMS, bool) {
++	header, _, _ := bytes.Cut(data, []byte("\n\n"))
++	h := map[string]string{}
++	for _, line := range strings.Split(string(header), "\n") {
++		if k, v, ok := strings.Cut(line, ": "); ok {
++			h[k] = v
++		}
++	}
++	if h["dir"] == "mo" {
++		return storedSMS{}, false
++	}
++	content := fmt.Sprintf("有一条短信无法解析（编号 %s）。请打开设备后台的短信页面查看。", name)
++	from := []rune(strings.Map(func(r rune) rune {
++		if unicode.IsPrint(r) && r != utf8.RuneError {
++			return r
++		}
++		return -1
++	}, h["from"]))
++	if len(from) > 0 && len(from) <= 32 {
++		content += "\n发件号码：" + string(from)
++	}
++	if stamp, err := strconv.ParseInt(h["received"], 10, 64); err == nil && stamp > 0 && stamp <= 4102444800 {
++		written = time.Unix(stamp, 0)
++	}
++	digest := sha256.Sum256(append([]byte("unreadable\x00"+name+"\x00"), data...))
++	message := smsMessage{SIMSlot: "SIM 1", Sender: "AirSIM", Content: content, Timestamp: written.UTC(), DeliveryID: "mu300-" + hex.EncodeToString(digest[:])}
++	return storedSMS{Memory: "MU300_POOL", Message: message}, true
 +}
 +
 +func (b *mu300SMSBackend) snapshot() ([]storedSMS, error) {
@@ -7518,7 +7583,21 @@ index 0000000..1c6a272
 +		}
 +		item, incoming, err := parseMU300PoolMessage(entry.Name(), data)
 +		if err != nil {
-+			return nil, err
++			// One bad entry must not hide every other message, but the user has
++			// to know that it exists: deliver a notice in its place. Log it once;
++			// the file name is an index and reveals nothing about the SMS.
++			if !b.skipped[entry.Name()] {
++				if b.skipped == nil {
++					b.skipped = map[string]bool{}
++				}
++				b.skipped[entry.Name()] = true
++				log.Printf("unreadable SMS pool entry %s: %v", entry.Name(), err)
++			}
++			var written time.Time
++			if info, err := entry.Info(); err == nil {
++				written = info.ModTime()
++			}
++			item, incoming = unreadableSMSNotice(entry.Name(), data, written)
 +		}
 +		if incoming {
 +			items = append(items, item)
@@ -9043,10 +9122,10 @@ index 0000000..8270138
 +}
 diff --git a/module/module-agent/mu300_sms_test.go b/module/module-agent/mu300_sms_test.go
 new file mode 100644
-index 0000000..34a1c08
+index 0000000..875c4f3
 --- /dev/null
 +++ b/module/module-agent/mu300_sms_test.go
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,408 @@
 +package main
 +
 +import (
@@ -9143,25 +9222,109 @@ index 0000000..34a1c08
 +	}
 +}
 +
-+func TestMU300SMSPoolRejectsIncompleteAndLinkedFiles(t *testing.T) {
-+	for _, kind := range []string{"truncated", "symlink", "invalid-utf8"} {
-+		t.Run(kind, func(t *testing.T) {
++// One unreadable entry must not hide the others, and the user is told about it.
++func TestMU300SMSUnreadableEntryBecomesNotice(t *testing.T) {
++	for name, c := range map[string]struct{ raw, sender string }{
++		"truncated":   {"id: 000001\ndir: mt\nfrom: TEST-SENDER\nreceived: 1767225600\nlength: 99\n\npartial", "TEST-SENDER"},
++		"empty body":  {"id: 000001\ndir: mt\nfrom: TEST-SENDER\nreceived: 1767225600\nlength: 0\n\n\n", "TEST-SENDER"},
++		"garbage":     {"\xff", ""},
++		"junk sender": {"id: 000001\ndir: mt\nfrom: \xff\x01\n\nx", ""},
++	} {
++		t.Run(name, func(t *testing.T) {
 +			a := smsFixture(t)
-+			path := writeSMSFixture(t, a, "000001", "mt", "fixture")
-+			switch kind {
-+			case "truncated":
-+				os.WriteFile(path, []byte("id: 000001\ndir: mt\n\npartial"), 0600)
-+			case "symlink":
-+				os.Remove(path)
-+				os.Symlink("/dev/null", path)
-+			case "invalid-utf8":
-+				os.WriteFile(path, []byte{255}, 0600)
++			path := writeSMSFixture(t, a, "000001", "mt", "broken")
++			if err := os.WriteFile(path, []byte(c.raw), 0600); err != nil {
++				t.Fatal(err)
 +			}
++			writeSMSFixture(t, a, "000002", "mt", "good fixture")
 +			a.mu300RefreshSMS()
-+			if a.smsError == "" || len(a.messages) != 0 {
-+				t.Fatal("invalid pool accepted")
++			if a.smsError != "" || len(a.messages) != 2 {
++				t.Fatalf("want good message and notice: %q %d", a.smsError, len(a.messages))
++			}
++			var notice smsMessage
++			good := false
++			for _, m := range a.messages {
++				if m.Message.Sender == "AirSIM" {
++					notice = m.Message
++				} else if m.Message.Content == "good fixture" {
++					good = true
++				}
++			}
++			if !good || !strings.Contains(notice.Content, "000001") || notice.Timestamp.Year() < 2026 {
++				t.Fatalf("notice: %v %+v", good, notice)
++			}
++			if got := strings.Contains(notice.Content, "发件号码"); got != (c.sender != "") || !strings.Contains(notice.Content, c.sender) {
++				t.Fatalf("sender line: %q", notice.Content)
++			}
++			if n, err := a.mu300AckSMS([]string{notice.DeliveryID}); err != nil || n != 1 {
++				t.Fatalf("ack: %d %v", n, err)
++			}
++			restarted := smsFixture(t)
++			restarted.mu300SMS.pool, restarted.mu300SMS.state = a.mu300SMS.pool, a.mu300SMS.state
++			restarted.mu300RefreshSMS()
++			if len(restarted.messages) != 1 || restarted.messages[0].Message.Content != "good fixture" {
++				t.Fatal("dismissed notice came back")
++			}
++			// Once the entry is readable, the real message arrives.
++			writeSMSFixture(t, restarted, "000001", "mt", "repaired fixture")
++			restarted.mu300RefreshSMS()
++			if len(restarted.messages) != 2 {
++				t.Fatalf("repaired message missing: %d", len(restarted.messages))
 +			}
 +		})
++	}
++}
++
++func TestMU300SMSUnreadableOutgoingEntryIsSilent(t *testing.T) {
++	a := smsFixture(t)
++	path := writeSMSFixture(t, a, "000001", "mo", "broken")
++	if err := os.WriteFile(path, []byte("id: 000001\ndir: mo\n\npartial"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	a.mu300RefreshSMS()
++	if a.smsError != "" || len(a.messages) != 0 {
++		t.Fatalf("outgoing entry announced: %q %d", a.smsError, len(a.messages))
++	}
++}
++
++// The firmware stores an emoji as two encoded surrogates; it must come out whole.
++func TestMU300SMSSurrogatePairsAreJoined(t *testing.T) {
++	for name, c := range map[string]struct{ stored, want string }{
++		"one":      {"hi \xed\xa0\xbd\xed\xb8\x91 there", "hi \U0001F611 there"},
++		"adjacent": {"\xed\xa0\xbd\xed\xb8\x80\xed\xa0\xbe\xed\xb7\xaa", "\U0001F600\U0001F9EA"},
++		"chinese":  {"\u8868\u60c5\xed\xa0\xbd\xed\xb8\x80\u597d", "\u8868\u60c5\U0001F600\u597d"},
++		"lone":     {"a \xed\xa0\xbd b", "a \ufffd b"},
++		"bad byte": {"a \xff b", "a \ufffd b"},
++	} {
++		t.Run(name, func(t *testing.T) {
++			a := smsFixture(t)
++			writeSMSFixture(t, a, "000001", "mt", c.stored)
++			a.mu300RefreshSMS()
++			if a.smsError != "" || len(a.messages) != 1 {
++				t.Fatalf("message dropped: %q %d", a.smsError, len(a.messages))
++			}
++			if got := a.messages[0].Message.Content; got != c.want {
++				t.Fatalf("content: %q want %q", got, c.want)
++			}
++			if n, err := a.mu300AckSMS([]string{a.messages[0].Message.DeliveryID}); err != nil || n != 1 {
++				t.Fatalf("ack: %d %v", n, err)
++			}
++			a.mu300RefreshSMS()
++			if len(a.messages) != 0 {
++				t.Fatal("acknowledged SMS redelivered")
++			}
++		})
++	}
++}
++
++func TestMU300SMSPoolRejectsLinkedFiles(t *testing.T) {
++	a := smsFixture(t)
++	path := writeSMSFixture(t, a, "000001", "mt", "fixture")
++	os.Remove(path)
++	os.Symlink("/dev/null", path)
++	a.mu300RefreshSMS()
++	if a.smsError == "" || len(a.messages) != 0 {
++		t.Fatal("linked file accepted")
 +	}
 +}
 +
@@ -11510,10 +11673,10 @@ index feb238d..078029f 100644
  	connection, err := dial("tcp", endpoint)
 diff --git a/module/module-agent/mu300_sms_content_test.go b/module/module-agent/mu300_sms_content_test.go
 new file mode 100644
-index 0000000..79a9598
+index 0000000..eab67ef
 --- /dev/null
 +++ b/module/module-agent/mu300_sms_content_test.go
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,193 @@
 +package main
 +
 +import (
@@ -11626,8 +11789,10 @@ index 0000000..79a9598
 +	}
 +}
 +
++// The native pool is covered by TestMU300SMSUnreadableEntryBecomesNotice: one bad
++// file there is replaced by a notice and does not fail the whole scan.
 +func TestMU300ContentFailureThenRescanPreservesDelivery(t *testing.T) {
-+	for _, source := range []string{"native", "native_json", "compat"} {
++	for _, source := range []string{"native_json", "compat"} {
 +		for _, damage := range []string{"truncated", "empty-body"} {
 +			t.Run(source+"/"+damage, func(t *testing.T) {
 +				a, path, complete := contentSMSFixture(t, source, "收到敏感短信\n完整测试正文")
