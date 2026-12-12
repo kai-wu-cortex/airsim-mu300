@@ -1,0 +1,33 @@
+#!/bin/sh /etc/rc.common
+# Reference init script for ZTE F50Pro (MU3356) running GKI 6.6.98 OpenWrt.
+# Loads user-supplied sprdphone audio kernel modules from /lib/f50pro-gki/audio/
+# and triggers ALSA DSP/VBC/CVS profile loading once the card registers,
+# without invoking audiocp_boot/{stop,start}. Proprietary modules are not
+# redistributed in this repository.
+START=90
+
+boot() {
+    case "$(uname -r)" in 6.6.98-*) ;; *) exit 0 ;; esac
+    (
+        echo "=== f50pro-gki-audio start $(uname -r) ==="
+        A=/lib/f50pro-gki/audio
+        for m in audio-fsa4480 audio-misc audio-card audio-codec audio-dai audio-platform; do
+            mod_name=$(echo "$m" | tr - _)
+            grep -q "^${mod_name} " /proc/modules && { echo "already: $m"; continue; }
+            /opt/mu300/bin/busybox insmod "$A/$m.ko" 2>&1 && echo "ok: $m" || echo "FAIL: $m"
+        done
+        sleep 1
+        cat /proc/asound/cards 2>&1 || true
+        BOOT=/sys/devices/platform/audiocp_boot
+        if [ -r "$BOOT/status" ]; then
+            echo "audiocp_boot status (no stop/start): $(od -An -tu4 -N12 "$BOOT/status" 2>/dev/null)"
+        fi
+        if grep -q sprdphone /proc/asound/cards 2>/dev/null && command -v amixer >/dev/null 2>&1; then
+            card=$(awk '/sprdphone/ {print $1; exit}' /proc/asound/cards 2>/dev/null)
+            for ctl in "Audio Structure Profile Update" "DSP VBC Profile Update" "CVS Profile Update"; do
+                amixer -c "$card" cset name="$ctl" 1 2>&1 || true
+            done
+            touch /tmp/f50pro-gki-profiles-loaded
+        fi
+    ) > /tmp/f50pro-gki-audio.log 2>&1 &
+}

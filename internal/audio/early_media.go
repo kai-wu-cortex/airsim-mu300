@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os/exec"
 	"strconv"
 	"sync"
 	"time"
@@ -14,10 +13,11 @@ import (
 // shares the duplex reservation but never opens aplay or feeds an AP uplink.
 // A physical early-media source is NOT enabled by merely having this adapter.
 func (b *Bridge) OpenEarlyMedia(parent context.Context) (io.ReadCloser, error) {
-	return b.openEarlyMedia(parent, startMU300EarlyCapture)
+	return b.openEarlyMediaWithStart(parent, startMU300EarlyCaptureWithSize)
 }
 
 type earlyCaptureStart func(context.Context) (io.ReadCloser, func(), error)
+type earlyCaptureStartSized func(context.Context) (io.ReadCloser, int, func(), error)
 type earlyCaptureStream struct {
 	reader *io.PipeReader
 	cancel context.CancelFunc
@@ -32,6 +32,12 @@ func (s *earlyCaptureStream) Close() error {
 	return nil
 }
 func (b *Bridge) openEarlyMedia(parent context.Context, start earlyCaptureStart) (io.ReadCloser, error) {
+	return b.openEarlyMediaWithStart(parent, func(ctx context.Context) (io.ReadCloser, int, func(), error) {
+		r, c, e := start(ctx)
+		return r, 960 * 4, c, e
+	})
+}
+func (b *Bridge) openEarlyMediaWithStart(parent context.Context, start earlyCaptureStartSized) (io.ReadCloser, error) {
 	if !b.busy.CompareAndSwap(false, true) {
 		return nil, errors.New("audio already owned")
 	}
@@ -44,7 +50,7 @@ func (b *Bridge) openEarlyMedia(parent context.Context, start earlyCaptureStart)
 		defer b.busy.Store(false)
 		defer cancel()
 		defer w.Close()
-		captured, cleanup, err := start(ctx)
+		captured, rawBytes, cleanup, err := start(ctx)
 		if err != nil {
 			w.CloseWithError(errors.New("early capture unavailable"))
 			return
@@ -62,8 +68,11 @@ func (b *Bridge) openEarlyMedia(parent context.Context, start earlyCaptureStart)
 			}
 		}()
 		defer close(watchDone)
-		raw := make([]byte, 960*4)
-		down := NewDownsampler()
+		raw := make([]byte, rawBytes)
+		var down *Downsampler
+		if rawBytes != FrameBytes {
+			down = NewDownsampler()
+		}
 		for {
 			if _, err = io.ReadFull(captured, raw); err != nil {
 				w.CloseWithError(errors.New("early capture ended"))
@@ -72,7 +81,12 @@ func (b *Bridge) openEarlyMedia(parent context.Context, start earlyCaptureStart)
 			if ctx.Err() != nil {
 				return
 			}
-			frame := down.Convert(raw)
+			var frame []byte
+			if down == nil {
+				frame = append([]byte(nil), raw...)
+			} else {
+				frame = down.Convert(raw)
+			}
 			b.DownlinkLimited.Add(downGain.apply(frame))
 			if err = writeFull(w, frame); err != nil {
 				return
@@ -83,13 +97,13 @@ func (b *Bridge) openEarlyMedia(parent context.Context, start earlyCaptureStart)
 	return stream, nil
 }
 
-func startMU300EarlyCapture(ctx context.Context) (io.ReadCloser, func(), error) {
+func startMU300EarlyCaptureWithSize(ctx context.Context) (io.ReadCloser, int, func(), error) {
 	if err := CheckTools(); err != nil {
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
 	devices, err := Discover()
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
 	stop := func() {
 		clean, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -98,24 +112,22 @@ func startMU300EarlyCapture(ctx context.Context) (io.ReadCloser, func(), error) 
 	}
 	if err = run(ctx, "/usr/bin/mu300-voice", "audio", "start", "dsp"); err != nil {
 		stop()
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
 	if err = run(ctx, "amixer", "-q", "-c", strconv.Itoa(devices.Card), "cset", "name=agdsp_access_en", "1"); err != nil {
 		stop()
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
-	// Same validated DAC1 downlink tap as duplex. Alerting-phase usability still
-	// needs separate real-call acceptance before the gateway may advertise it.
-	capture := exec.CommandContext(ctx, "arecord", "--fatal-errors", "-q", "-D", devices.Capture, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2", "--period-size=960", "--buffer-size=5760")
+	capture, rawBytes := devices.CaptureCommand(ctx)
 	reader, err := capture.StdoutPipe()
 	if err != nil {
 		stop()
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
 	if err = capture.Start(); err != nil {
 		reader.Close()
 		stop()
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
-	return reader, func() { _ = capture.Wait(); stop() }, nil
+	return reader, rawBytes, func() { _ = capture.Wait(); stop() }, nil
 }

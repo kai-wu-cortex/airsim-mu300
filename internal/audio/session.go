@@ -107,7 +107,7 @@ func (b *Bridge) serve(parent context.Context, c net.Conn, r io.Reader, selfTest
 	}
 	// The vendor 5.4 DMA driver cannot safely resubmit the same descriptor after
 	// an xrun. Exit and close the stream instead of ALSA's PREPARE/START recovery.
-	capture := exec.CommandContext(ctx, "arecord", "--fatal-errors", "-q", "-D", devices.Capture, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2", "--period-size=960", "--buffer-size=5760")
+	capture, rawBytes := devices.CaptureCommand(ctx)
 	play := exec.CommandContext(ctx, "aplay", "--fatal-errors", "-q", "-D", devices.Playback, "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "--period-size=320", "--buffer-size=1920")
 	captured, err := capture.StdoutPipe()
 	if err != nil {
@@ -151,8 +151,11 @@ func (b *Bridge) serve(parent context.Context, c net.Conn, r io.Reader, selfTest
 		}
 	}()
 	go func() {
-		d := NewDownsampler()
-		raw := make([]byte, 960*4)
+		var d *Downsampler
+		if rawBytes != FrameBytes {
+			d = NewDownsampler()
+		}
+		raw := make([]byte, rawBytes)
 		for {
 			if _, e := io.ReadFull(captured, raw); e != nil {
 				// EOF from the ALSA process is a hardware-stream failure, unlike
@@ -164,7 +167,12 @@ func (b *Bridge) serve(parent context.Context, c net.Conn, r io.Reader, selfTest
 				}
 				return
 			}
-			frame := d.Convert(raw)
+			var frame []byte
+			if d == nil {
+				frame = append([]byte(nil), raw...)
+			} else {
+				frame = d.Convert(raw)
+			}
 			b.DownlinkLimited.Add(downGain.apply(frame))
 			c.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			if e := writeFull(c, frame); e != nil {

@@ -1,0 +1,58 @@
+#!/bin/sh /etc/rc.common
+# AirSIM for MU300 - ZTE F50Pro (MU3356 / ums9632) OpenWrt opt-in init script.
+# On GKI 6.6.98 kernels with sprdphone sound card support, enables
+# AIRSIM_VOICE_CAPTURE=1 so full-duplex VoNR audio captures from FE_ST_VOICE_C
+# (8 kHz mono). On kernels without CONFIG_SOUND, runs in control/SMS-only mode.
+START=98
+STOP=9
+USE_PROCD=1
+
+AIRSIM_PATH=/usr/lib/airsim/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin:/opt/mu300/busybox-bin
+AIRSIM_DATA=/mnt/mu300-disk/extra/airsim/data
+
+start_service() {
+	. /lib/functions.sh
+	config_load airsim
+	config_get_bool enabled main enabled 0
+	[ "$enabled" = 1 ] || return 0
+	config_get interface main interface br-lan
+	case "$interface" in *[!a-zA-Z0-9_.-]*|'') return 1 ;; esac
+	config_get pcm_downlink_gain_db main pcm_downlink_gain_db 0
+	config_get pcm_uplink_gain_db main pcm_uplink_gain_db 0
+	case "$pcm_downlink_gain_db" in [0-9]|1[0-2]) ;; *) return 1 ;; esac
+	case "$pcm_uplink_gain_db" in [0-9]|1[0-2]) ;; *) return 1 ;; esac
+	[ -x /usr/bin/mu300-at ] || return 1
+	grep -q ' /mnt/mu300-disk ' /proc/mounts || return 1
+	umask 077
+	mkdir -p "$AIRSIM_DATA"
+
+	VOICE_CAP_ENV="AIRSIM_VOICE_CAPTURE=0"
+	case "$(uname -r)" in 6.6.98-*) VOICE_CAP_ENV="AIRSIM_VOICE_CAPTURE=1" ;; esac
+
+	procd_open_instance agent
+	procd_set_param command /usr/lib/airsim/airsim-mu300d --run-agent
+	procd_set_param term_timeout 30
+	procd_set_param env AIRSIM_RUNTIME_PROFILE=mu300-openwrt AIRSIM_VOICE_BACKEND=mu300 AIRSIM_DATA_DIR="$AIRSIM_DATA" PATH="$AIRSIM_PATH" "$VOICE_CAP_ENV"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	procd_open_instance bridge
+	if [ -f "$AIRSIM_DATA/management.json" ]; then
+		procd_set_param command /usr/lib/airsim/airsim-mu300d
+	else
+		procd_set_param command /usr/lib/airsim/airsim-mu300d --interface "$interface"
+	fi
+	procd_append_param command --pcm-downlink-gain-db "$pcm_downlink_gain_db" --pcm-uplink-gain-db "$pcm_uplink_gain_db"
+	procd_set_param term_timeout 25
+	procd_set_param env PATH="$AIRSIM_PATH" "$VOICE_CAP_ENV"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger airsim
+}
