@@ -1,0 +1,62 @@
+#!/bin/sh
+# AirSIM F50Pro compatibility shim for /usr/bin/mu300-at.
+# The AirSIM agent calls "mu300-at -t N -" and writes exactly one command line
+# to stdin. The F50Pro (u30pro) firmware tool /opt/mu300/bin/mu300-at only
+# accepts the command as an argument, so translate stdin mode and delegate.
+# The firmware tool keeps sole ownership of the modem via mu300-atd.
+set -eu
+REAL=/opt/mu300/bin/mu300-at
+seconds=
+if [ "${1:-}" = -t ]; then
+    [ "$#" -ge 2 ] || exit 2
+    seconds=$2
+    shift 2
+fi
+[ "$#" -eq 1 ] || exit 2
+command=$1
+if [ "$command" = - ]; then
+    IFS= read -r command || [ -n "$command" ] || exit 2
+    # Exactly one request line; anything after it is rejected.
+    extra=
+    if IFS= read -r extra || [ -n "$extra" ]; then
+        exit 2
+    fi
+fi
+[ -n "$command" ] || exit 2
+# Many SIMs store no MSISDN, so AT+CNUM fails (+CME ERROR: 22). The firmware
+# already learns the subscriber number from IMS/SIM (mu300dash status ->
+# cell.ident.msisdn). Use that real value only when the modem has none.
+if [ "$command" = AT+CNUM ]; then
+    out=$("$REAL" -t "${seconds:-6}" "$command" 2>&1) || :
+    if printf '%s\n' "$out" | grep -q '^+CNUM:'; then
+        printf '%s\n' "$out"
+        exit 0
+    fi
+    # On this dual-SIM board the AT channel follows whichever SIM the
+    # firmware has active, so identify it by IMSI on this same channel and
+    # take the number of the matching mu300dash slot (never guess a slot).
+    imsi=$("$REAL" -t 3 AT+CIMI 2>/dev/null | tr -d '\r' | grep -E '^[0-9]{6,15}$' | head -n 1) || imsi=
+    number=
+    if [ -n "$imsi" ]; then
+        for slot in 0 1; do
+            status=$(ubus -t 5 call mu300dash status "{\"slot\":\"$slot\"}" 2>/dev/null) || continue
+            [ "$(printf '%s' "$status" | jsonfilter -e '@.cell.card' 2>/dev/null)" = "$slot" ] || continue
+            [ "$(printf '%s' "$status" | jsonfilter -e '@.cell.ident.imsi' 2>/dev/null)" = "$imsi" ] || continue
+            number=$(printf '%s' "$status" | jsonfilter -e '@.cell.ident.msisdn' 2>/dev/null) || number=
+            break
+        done
+    fi
+    case "$number" in
+        +[0-9]*) digits=${number#+}; type=145 ;;
+        [0-9]*) digits=$number; type=129 ;;
+        *) digits= ;;
+    esac
+    case "$digits" in ''|*[!0-9]*) printf '%s\n' "$out"; exit 1 ;; esac
+    [ "${#digits}" -ge 5 ] && [ "${#digits}" -le 15 ] || { printf '%s\n' "$out"; exit 1; }
+    printf '+CNUM: "","%s",%s\r\nOK\r\n' "$number" "$type"
+    exit 0
+fi
+if [ -n "$seconds" ]; then
+    exec "$REAL" -t "$seconds" "$command"
+fi
+exec "$REAL" "$command"

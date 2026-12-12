@@ -1,0 +1,183 @@
+#!/bin/sh
+set -u
+
+case "$(uname -r)" in
+    6.6.98-*) ;;
+    *)
+        [ -x /opt/mu300/bin/mu300-voice ] && exec /opt/mu300/bin/mu300-voice "$@"
+        echo "mu300-voice: unsupported kernel $(uname -r)" >&2
+        exit 1
+        ;;
+esac
+
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/mu300/bin:/opt/mu300/busybox-bin"
+TMP=/run/mu300-voice
+mkdir -p "$TMP" 2>/dev/null || true
+chmod 700 "$TMP" 2>/dev/null || true
+SCENE_PID=$TMP/scene.pid
+SCENE_LOG=$TMP/scene.log
+
+card=$(awk '/sprdphone/ {print $1; exit}' /proc/asound/cards 2>/dev/null || true)
+[ -n "$card" ] || { echo "mu300-voice: sprdphone sound card not registered" >&2; exit 1; }
+VOICE=$(awk -F': ' 'index($2, "FE_ST_VOICE ") == 1 { split($1, a, "-"); print a[2] + 0; exit }' /proc/asound/pcm 2>/dev/null || true)
+VOICE=${VOICE:-5}
+RATE=${MU300_VOICE_RATE:-8000}
+
+pipe_voice() {
+    [ -c /dev/audio_pipe_voice ] || return 0
+    case "$1" in
+        start) printf '\064\000\002\000\000\000\000\000\033\000\000\000\001\000\000\000\000\000\000\000' > /dev/audio_pipe_voice 2>/dev/null || true ;;
+        stop1) printf '\064\000\002\000\002\000\000\000\033\000\000\000\000\000\000\000\000\000\000\000' > /dev/audio_pipe_voice 2>/dev/null || true ;;
+        stop2) printf '\064\000\002\000\003\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' > /dev/audio_pipe_voice 2>/dev/null || true ;;
+    esac
+}
+
+scene_running() {
+    [ -f "$SCENE_PID" ] && kill -0 "$(cat "$SCENE_PID" 2>/dev/null)" 2>/dev/null
+}
+
+ensure_profiles_loaded() {
+    if [ -f /tmp/f50pro-gki-profiles-loaded ] || [ -f "$TMP/profiles-loaded" ]; then
+        return 0
+    fi
+    for ctl in "Audio Structure Profile Update" "DSP VBC Profile Update" "CVS Profile Update"; do
+        amixer -q -c "$card" cset name="$ctl" 1 >/dev/null 2>&1 || true
+    done
+    touch /tmp/f50pro-gki-profiles-loaded "$TMP/profiles-loaded" 2>/dev/null || true
+}
+
+audio_start() {
+    scene_running && return 0
+    ensure_profiles_loaded
+
+    amixer -q -c "$card" cset name="Mic Mute" 0 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="Aux Mic Mute" 0 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="Aux Mic2 Mute" 0 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="HP Mic Mute" 0 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="VBC_UL_MUTE" 0 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="agdsp_access_en" 1 >/dev/null 2>&1 || true
+    pipe_voice start
+
+    # Stock Android <handset>
+    amixer -q -c "$card" cset name="SPKL CHN TYPE" "SPK_DAS_TYPE" >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="VBC_PLAYBACK_SEL" "SPK" >/dev/null 2>&1 || true
+    for c in \
+        "VBC_DA0_CODEC FAST_DA0_CODEC" \
+        "VBC_DA0_CODEC FAST_DPBF_DA0_CODEC" \
+        "VBC_DA0_CODEC LOOP_DA0_CODEC" \
+        "VBC_DA0_CODEC VOICE_DA0_CODEC" \
+        "VBC_DA0_CODEC VOIP_DA0_CODEC" \
+        "VBC_DA0_CODEC OFFLOAD_DA0_CODEC" \
+        "VBC_DA0_CODEC MM_DA0_CODEC" \
+        "VBC_AP23_DA0_CODEC AP23_DA0_CODEC" \
+        "VBC_FM_DA0_CODEC FM_DA0_CODEC" \
+        "DSP_VOICE_PLAY VOICE_PLAY"
+    do
+        amixer -q -c "$card" cset name="$c" 1 >/dev/null 2>&1 || true
+    done
+    amixer -q -c "$card" cset name="VBC_DA0_MIXER0" "HALF_ADD" >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="EAR_AOL Mixer DACAOL Switch" 1 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="AOL EAR Sel" "EAR" >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="AO Mixer AOL Switch" 1 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="DAAOL BUF DCCAL" "HW_CAL_MODE" >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="Earpiece Function" 1 >/dev/null 2>&1 || true
+
+    # Stock Android <MainMic>
+    amixer -q -c "$card" cset name="TOPA ADC01 CHN SEL" "MIC1_MIC3_TYPE_HDR" >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="CODEC MIC SEL" "MIC13_TYPE" >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="ADC_1 Mixer MIC1PGA_1 Switch" 1 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="ADC_3 Mixer HPMICPGA_3 Switch" 1 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="AUD ADC0 Switch" 1 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="AUD ADC2 Switch" 1 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="Mic Function" 1 >/dev/null 2>&1 || true
+
+    # Stock Android <be_switch><codec_c>
+    for c in \
+        "VBC_CAPTURE_DSP CAPTURE_AD0_AD1_CODEC" \
+        "VBC_CAPTURE_DPBF CAP_DPBF_AD0_AD1_CODEC" \
+        "VBC_AP01_CAPTURE AP01_AD6_CODEC" \
+        "VBC_AP23_CAPTURE AP23_AD7_CODEC" \
+        "VOIP VOIP_AD0_AD1_CODEC" \
+        "LOOP LOOP_AD0_AD1_CODEC" \
+        "VOICE VOICE_AD0_AD1_CODEC" \
+        "DSP_VOICE_CAP VOICE_CAP"
+    do
+        amixer -q -c "$card" cset name="$c" 1 >/dev/null 2>&1 || true
+    done
+
+    # Native Android voice framing: capture FIRST then playback, period_size=160, periods=2
+    /usr/bin/pcmhost-voice "/dev/snd/pcmC${card}D${VOICE}c,/dev/snd/pcmC${card}D${VOICE}p" "$RATE" 1 160 2 >"$SCENE_LOG" 2>&1 &
+    echo $! > "$SCENE_PID"
+    n=0
+    while ! grep -q '^started' "$SCENE_LOG" 2>/dev/null; do
+        scene_running || { audio_stop >/dev/null 2>&1; echo "mu300-voice: pcmhost-voice exited: $(cat "$SCENE_LOG")" >&2; return 1; }
+        n=$((n + 1))
+        [ "$n" -ge 50 ] && { audio_stop >/dev/null 2>&1; echo "mu300-voice: pcmhost-voice timeout" >&2; return 1; }
+        usleep 50000 2>/dev/null || sleep 1
+    done
+    usleep 300000 2>/dev/null || sleep 1
+
+    prof=${MU300_VOICE_PROFILE:-33685509}
+    ctlset "$card" "NXP Profile Select" "$prof" >/dev/null 2>&1 || true
+    ctlset "$card" "VBC_VOLUME" "${MU300_VOICE_VOLUME:-5}" >/dev/null 2>&1 || true
+    ctlset "$card" "DSP VBC Profile Select" "$prof" >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="VBC_DL_MUTE" 0 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="VBC_DSP_VOICE_CAPTURE_TYPE" "${MU300_VOICE_CAPTURE_TYPE:-0}" >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="VBC_DSP_VOICE_PCM_PLAY_MODE" "${MU300_VOICE_PLAY_MODE:-1}" >/dev/null 2>&1 || true
+    return 0
+}
+
+audio_stop() {
+    pipe_voice stop1
+    if [ -f "$SCENE_PID" ]; then
+        pid=$(cat "$SCENE_PID" 2>/dev/null || true)
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+        n=0
+        while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$n" -lt 30 ]; do
+            usleep 50000 2>/dev/null || sleep 1
+            n=$((n + 1))
+        done
+        [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
+        rm -f "$SCENE_PID"
+    fi
+
+    amixer -q -c "$card" cset name="VBC_DSP_VOICE_PCM_PLAY_MODE" 0 >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="VBC_DL_MUTE" 1 >/dev/null 2>&1 || true
+    for c in \
+        "DSP_VOICE_CAP VOICE_CAP" "VOICE VOICE_AD0_AD1_CODEC" "LOOP LOOP_AD0_AD1_CODEC" \
+        "VOIP VOIP_AD0_AD1_CODEC" "VBC_AP23_CAPTURE AP23_AD7_CODEC" "VBC_AP01_CAPTURE AP01_AD6_CODEC" \
+        "VBC_CAPTURE_DPBF CAP_DPBF_AD0_AD1_CODEC" "VBC_CAPTURE_DSP CAPTURE_AD0_AD1_CODEC" \
+        "Mic Function" "AUD ADC0 Switch" "AUD ADC2 Switch" \
+        "ADC_1 Mixer MIC1PGA_1 Switch" "ADC_3 Mixer HPMICPGA_3 Switch" \
+        "Earpiece Function" "AO Mixer AOL Switch" "EAR_AOL Mixer DACAOL Switch" \
+        "DSP_VOICE_PLAY VOICE_PLAY" "VBC_FM_DA0_CODEC FM_DA0_CODEC" "VBC_AP23_DA0_CODEC AP23_DA0_CODEC" \
+        "VBC_DA0_CODEC MM_DA0_CODEC" "VBC_DA0_CODEC OFFLOAD_DA0_CODEC" "VBC_DA0_CODEC VOIP_DA0_CODEC" \
+        "VBC_DA0_CODEC VOICE_DA0_CODEC" "VBC_DA0_CODEC LOOP_DA0_CODEC" \
+        "VBC_DA0_CODEC FAST_DPBF_DA0_CODEC" "VBC_DA0_CODEC FAST_DA0_CODEC"
+    do
+        amixer -q -c "$card" cset name="$c" 0 >/dev/null 2>&1 || true
+    done
+    amixer -q -c "$card" cset name="VBC_DA0_MIXER0" "NOT_MIX" >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="CODEC MIC SEL" "MIC1_TYPE" >/dev/null 2>&1 || true
+    amixer -q -c "$card" cset name="TOPA ADC01 CHN SEL" "MIC1_MIC2_TYPE" >/dev/null 2>&1 || true
+    pipe_voice stop2
+    amixer -q -c "$card" cset name="agdsp_access_en" 0 >/dev/null 2>&1 || true
+    return 0
+}
+
+case "${1:-status}" in
+    audio)
+        case "${2:-}" in
+            start) audio_start ;;
+            stop)  audio_stop ;;
+            *) echo "usage: mu300-voice audio start [dsp]|stop" >&2; exit 2 ;;
+        esac ;;
+    status)
+        if scene_running; then
+            echo "running (card=$card voice=$VOICE pid=$(cat "$SCENE_PID"))"
+        else
+            echo "stopped (card=$card voice=$VOICE)"
+        fi ;;
+    *)
+        echo "usage: mu300-voice {audio start|audio stop|status}" >&2; exit 2 ;;
+esac

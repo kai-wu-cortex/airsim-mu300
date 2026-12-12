@@ -1,8 +1,10 @@
 package audio
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
+	"slices"
 	"testing"
 )
 
@@ -12,6 +14,45 @@ func TestDiscoverUsesNames(t *testing.T) {
 		if e != nil || d.Capture != "hw:"+card+",16" {
 			t.Fatalf("%+v %v", d, e)
 		}
+	}
+}
+func TestCaptureCommandDefaultMode(t *testing.T) {
+	t.Setenv("AIRSIM_VOICE_CAPTURE", "")
+	d, err := ParseDevices(" 0 [sprdphoneums963]: sprdphone-ums963\n", "0-9: FE_ST_VOICE_C (*)\n0-16: FE_ST_DUMP (*)\n0-18: FE_ST_VOICE_PCM_P (*)\n")
+	if err != nil {
+		t.Fatalf("ParseDevices failed: %v", err)
+	}
+	if d.UseVoiceCapture() {
+		t.Fatal("expected UseVoiceCapture() to be false when env is unset")
+	}
+	cmd, rawBytes := d.CaptureCommand(context.Background())
+	if rawBytes != 960*4 {
+		t.Fatalf("expected 3840 rawBytes, got %d", rawBytes)
+	}
+	want := []string{"arecord", "--fatal-errors", "-q", "-D", "hw:0,16", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2", "--period-size=960", "--buffer-size=5760"}
+	if !slices.Equal(cmd.Args, want) {
+		t.Fatalf("unexpected default CaptureCommand args: %v (want %v)", cmd.Args, want)
+	}
+}
+func TestDiscoverVoiceCaptureMode(t *testing.T) {
+	t.Setenv("AIRSIM_VOICE_CAPTURE", "1")
+	d, err := ParseDevices(" 0 [sprdphoneums963]: sprdphone-ums963\n", "0-9: FE_ST_VOICE_C (*)\n0-18: FE_ST_VOICE_PCM_P (*)\n")
+	if err != nil {
+		t.Fatalf("expected ParseDevices to succeed without FE_ST_DUMP when AIRSIM_VOICE_CAPTURE=1: %v", err)
+	}
+	if !d.UseVoiceCapture() || d.VoiceCapture != "hw:0,9" || d.Playback != "hw:0,18" {
+		t.Fatalf("unexpected voice capture devices: %+v", d)
+	}
+	cmd, rawBytes := d.CaptureCommand(context.Background())
+	if rawBytes != FrameBytes {
+		t.Fatalf("expected FrameBytes (%d), got %d", FrameBytes, rawBytes)
+	}
+	want := []string{"arecord", "--fatal-errors", "-q", "-D", "hw:0,9", "-t", "raw", "-f", "S16_LE", "-r", "8000", "-c", "1", "--period-size=160", "--buffer-size=960"}
+	if !slices.Equal(cmd.Args, want) {
+		t.Fatalf("unexpected voice CaptureCommand args: %v (want %v)", cmd.Args, want)
+	}
+	if _, err := ParseDevices(" 0 [sprdphoneums963]: sprdphone-ums963\n", "0-16: FE_ST_DUMP (*)\n0-18: FE_ST_VOICE_PCM_P (*)\n"); err == nil {
+		t.Fatal("expected ParseDevices error when FE_ST_VOICE_C is missing with AIRSIM_VOICE_CAPTURE=1")
 	}
 }
 func TestResamplerContinuity(t *testing.T) {

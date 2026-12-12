@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+import fcntl
+import os
+import signal
+import struct
+import sys
+import time
+
+SNDRV_PCM_IOCTL_HW_PARAMS = 0xC2604111
+SNDRV_PCM_IOCTL_SW_PARAMS = 0xC0884113
+SNDRV_PCM_IOCTL_PREPARE = 0x00004140
+SNDRV_PCM_IOCTL_START = 0x00004142
+SNDRV_PCM_IOCTL_DROP = 0x00004143
+
+stop = False
+
+
+def on_sig(signum, frame):
+    global stop
+    stop = True
+
+
+def setup(dev, rate, ch, period_size, periods):
+    fd = os.open(dev, os.O_RDWR)
+    hp = bytearray(608)
+    for i in range(4, 260):
+        hp[i] = 0xFF
+    struct.pack_into("<I28x", hp, 4 + 0 * 32, 1 << 3)  # RW_INTERLEAVED
+    struct.pack_into("<I28x", hp, 4 + 1 * 32, 1 << 2)  # S16_LE
+    struct.pack_into("<I28x", hp, 4 + 2 * 32, 1 << 0)  # STD
+    for idx in range(21):
+        struct.pack_into("<III", hp, 260 + idx * 12, 0, 0xFFFFFFFF, 0)
+    struct.pack_into("<III", hp, 260 + 2 * 12, ch, ch, 4)
+    struct.pack_into("<III", hp, 260 + 3 * 12, rate, rate, 4)
+    struct.pack_into("<III", hp, 260 + 5 * 12, period_size, period_size, 4)
+    struct.pack_into("<III", hp, 260 + 7 * 12, periods, periods, 4)
+    struct.pack_into(
+        "<III", hp, 260 + 9 * 12, period_size * periods, period_size * periods, 4
+    )
+    struct.pack_into("<I", hp, 512, 0xFFFFFFFF)  # rmask
+    fcntl.ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, hp)
+    buf = struct.unpack_from("<I", hp, 260 + 9 * 12)[0]
+    per = struct.unpack_from("<I", hp, 260 + 5 * 12)[0]
+    pds = struct.unpack_from("<I", hp, 260 + 7 * 12)[0]
+
+    sp = bytearray(136)
+    struct.pack_into("<IIQ", sp, 0, 0, 1, 0)  # tstamp_mode=0, period_step=1
+    struct.pack_into("<Q", sp, 16, 1)  # avail_min=1
+    struct.pack_into("<Q", sp, 32, 1)  # start_threshold=1
+    struct.pack_into("<Q", sp, 40, 0xFFFFFFFFFFFFFFFF)  # stop_threshold=~0UL
+    fcntl.ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, sp)
+    fcntl.ioctl(fd, SNDRV_PCM_IOCTL_PREPARE)
+    print(
+        f"prepared {dev} rate={rate} ch={ch} buffer={buf} period={per} periods={pds}",
+        flush=True,
+    )
+    return fd
+
+
+def main():
+    if len(sys.argv) < 4:
+        print(
+            f"usage: {sys.argv[0]} DEVICE[,DEVICE...] RATE CHANNELS [PERIOD_SIZE] [PERIODS]",
+            file=sys.stderr,
+        )
+        return 2
+    devs = sys.argv[1].split(",")
+    rate = int(sys.argv[2])
+    ch = int(sys.argv[3])
+    period_size = int(sys.argv[4]) if len(sys.argv) > 4 else 160
+    periods = int(sys.argv[5]) if len(sys.argv) > 5 else 2
+    signal.signal(signal.SIGTERM, on_sig)
+    signal.signal(signal.SIGINT, on_sig)
+    signal.signal(signal.SIGHUP, on_sig)
+
+    fds = []
+    try:
+        for d in devs:
+            fds.append(setup(d, rate, ch, period_size, periods))
+        for idx, fd in enumerate(fds):
+            fcntl.ioctl(fd, SNDRV_PCM_IOCTL_START)
+            if idx == 0 and len(fds) > 1:
+                time.sleep(0.01)
+    except BaseException:
+        for fd in reversed(fds):
+            try:
+                fcntl.ioctl(fd, SNDRV_PCM_IOCTL_DROP)
+            except OSError:
+                pass
+            os.close(fd)
+        raise
+
+    print(f"started {len(fds)}", flush=True)
+    while not stop:
+        time.sleep(0.2)
+    for fd in reversed(fds):
+        try:
+            fcntl.ioctl(fd, SNDRV_PCM_IOCTL_DROP)
+        except OSError:
+            pass
+        os.close(fd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -87,3 +87,45 @@ func TestEarlyCaptureCancellationUnblocksStalledCapture(t *testing.T) {
 		t.Fatal("resource not released")
 	}
 }
+func TestEarlyCaptureDirect8kPassthrough(t *testing.T) {
+	b := &Bridge{}
+	raw, writer := io.Pipe()
+	cleaned := make(chan struct{})
+	stream, err := b.openEarlyMediaWithStart(context.Background(), func(context.Context) (io.ReadCloser, int, func(), error) {
+		return raw, FrameBytes, func() { close(cleaned) }, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcm := make([]byte, FrameBytes)
+	for i := 0; i < len(pcm); i += 2 {
+		binary.LittleEndian.PutUint16(pcm[i:], uint16(int16(1000+i)))
+	}
+	got := make(chan []byte, 1)
+	readErr := make(chan error, 1)
+	go func() {
+		frame := make([]byte, FrameBytes)
+		_, e := io.ReadFull(stream, frame)
+		readErr <- e
+		got <- frame
+	}()
+	if _, err = writer.Write(pcm); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-readErr; err != nil {
+		t.Fatal(err)
+	}
+	if frame := <-got; string(frame) != string(pcm) {
+		t.Fatalf("expected 8kHz frame passthrough without resampling")
+	}
+	writer.Close()
+	stream.Close()
+	select {
+	case <-cleaned:
+	case <-time.After(time.Second):
+		t.Fatal("returned before resource cleanup")
+	}
+	if b.busy.Load() {
+		t.Fatal("reservation leak")
+	}
+}
