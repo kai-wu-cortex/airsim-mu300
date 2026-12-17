@@ -1,0 +1,12 @@
+# Optional fixed Bluetooth address. Normally generated locally and persistently.
+# BDADDR=02:00:00:00:00:01
+
+# Adapter name shown to phones.
+# NAME=MU300-U30-Air
+
+# Reconnect paired phones when they come back in range (10 = 10s between scans).
+# AUTOCONNECT_INTERVAL=15
+
+# Bluetooth Class of Device used for the Android/iPhone device icon.
+# 0x01010c = Computer/Laptop (current), 0x5a020c = Phone/Smartphone, 0x240404 = Audio/Video headset.
+# DEVICE_CLASS=0x01010c

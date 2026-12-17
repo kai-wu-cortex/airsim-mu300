@@ -1,0 +1,1 @@
+{"luci-app-mu300-bt":{"description":"Manage MU300 Bluetooth","read":{"ubus":{"mu300-bt":["status"]}},"write":{"ubus":{"mu300-bt":["pair_window","device_action","battery_gatt","auto_connect","device_icon","hfp","pan"]}}}}

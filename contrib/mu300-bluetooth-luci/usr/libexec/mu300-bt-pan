@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Keep a BlueZ NAP server registered on the LAN bridge for Android PAN."""
+
+import ctypes
+import time
+
+BLUEZ = b"org.bluez"
+ADAPTER = b"/org/bluez/hci0"
+INTERFACE = b"org.bluez.NetworkServer1"
+BRIDGE = b"br-lan"
+
+lib = ctypes.CDLL("libdbus-1.so.3")
+lib.dbus_error_init.argtypes = [ctypes.c_void_p]
+lib.dbus_error_init.restype = None
+lib.dbus_error_free.argtypes = [ctypes.c_void_p]
+lib.dbus_error_free.restype = None
+lib.dbus_bus_get.argtypes = [ctypes.c_int, ctypes.c_void_p]
+lib.dbus_bus_get.restype = ctypes.c_void_p
+lib.dbus_connection_unref.argtypes = [ctypes.c_void_p]
+lib.dbus_connection_unref.restype = None
+lib.dbus_connection_get_is_connected.argtypes = [ctypes.c_void_p]
+lib.dbus_connection_get_is_connected.restype = ctypes.c_int
+lib.dbus_message_new_method_call.argtypes = [ctypes.c_char_p] * 4
+lib.dbus_message_new_method_call.restype = ctypes.c_void_p
+lib.dbus_message_iter_init_append.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+lib.dbus_message_iter_init_append.restype = None
+lib.dbus_message_iter_append_basic.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+lib.dbus_message_iter_append_basic.restype = ctypes.c_int
+lib.dbus_connection_send_with_reply_and_block.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+lib.dbus_connection_send_with_reply_and_block.restype = ctypes.c_void_p
+lib.dbus_message_get_type.argtypes = [ctypes.c_void_p]
+lib.dbus_message_get_type.restype = ctypes.c_int
+lib.dbus_message_get_error_name.argtypes = [ctypes.c_void_p]
+lib.dbus_message_get_error_name.restype = ctypes.c_char_p
+lib.dbus_message_unref.argtypes = [ctypes.c_void_p]
+lib.dbus_message_unref.restype = None
+
+
+def error_text(buf):
+    name, message = ctypes.cast(buf, ctypes.POINTER(ctypes.c_char_p))[:2]
+    return (name or b"").decode() + ": " + (message or b"").decode()
+
+
+def connect_bus():
+    error = ctypes.create_string_buffer(128)
+    lib.dbus_error_init(error)
+    conn = lib.dbus_bus_get(1, error)
+    if not conn:
+        text = error_text(error)
+        lib.dbus_error_free(error)
+        raise RuntimeError(text)
+    lib.dbus_error_free(error)
+    return conn
+
+
+def register(conn):
+    error = ctypes.create_string_buffer(128)
+    lib.dbus_error_init(error)
+    message = lib.dbus_message_new_method_call(BLUEZ, ADAPTER, INTERFACE, b"Register")
+    if not message:
+        lib.dbus_error_free(error)
+        raise RuntimeError("could not create D-Bus message")
+    iterator = ctypes.create_string_buffer(64)
+    lib.dbus_message_iter_init_append(message, iterator)
+    for value in (b"nap", BRIDGE):
+        string = ctypes.c_char_p(value)
+        if not lib.dbus_message_iter_append_basic(iterator, ord("s"), ctypes.byref(string)):
+            lib.dbus_message_unref(message)
+            lib.dbus_error_free(error)
+            raise RuntimeError("could not append NAP argument")
+    reply = lib.dbus_connection_send_with_reply_and_block(conn, message, 5000, error)
+    if not reply:
+        text = error_text(error)
+        lib.dbus_message_unref(message)
+        lib.dbus_error_free(error)
+        return "error", text
+    kind = lib.dbus_message_get_type(reply)
+    result = "error", "D-Bus error reply"
+    if kind != 3:
+        result = "ok", "NAP server registered"
+    else:
+        name = lib.dbus_message_get_error_name(reply)
+        name = name.decode() if name else ""
+        if name.endswith("AlreadyExists"):
+            result = "ok", "NAP server already registered"
+        else:
+            result = "error", name or "D-Bus error reply"
+    lib.dbus_message_unref(reply)
+    lib.dbus_message_unref(message)
+    lib.dbus_error_free(error)
+    return result
+
+
+conn = None
+last_status = None
+while True:
+    if conn and not lib.dbus_connection_get_is_connected(conn):
+        lib.dbus_connection_unref(conn)
+        conn = None
+    if conn is None:
+        try:
+            conn = connect_bus()
+        except Exception as exc:
+            print("D-Bus bus unavailable: %s" % exc, flush=True)
+            time.sleep(5)
+            continue
+    try:
+        status, detail = register(conn)
+    except Exception as exc:
+        print("NAP registration failed: %s" % exc, flush=True)
+        time.sleep(5)
+        continue
+    if status != last_status:
+        print("Bluetooth NAP %s on %s" % (detail, BRIDGE.decode()), flush=True)
+    last_status = status
+    time.sleep(30)

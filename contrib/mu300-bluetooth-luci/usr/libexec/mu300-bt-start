@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+CONF=/etc/mu300/bluetooth.conf
+STATE=/var/lib/mu300/bdaddr
+FW=/usr/lib/firmware
+modprobe wcn_bsp 2>/dev/null || true
+modprobe sprdbt_tty 2>/dev/null || true
+for i in $(seq 1 10); do [ -c /dev/ttyBT0 ] && break; sleep 1; done
+[ -c /dev/ttyBT0 ] || { echo 'Bluetooth H4 device /dev/ttyBT0 not found' >&2; exit 1; }
+BDADDR=$(sed -n 's/^BDADDR=\([0-9A-Fa-f:]\{17\}\)$/\1/p' "$CONF" 2>/dev/null | tail -n1)
+if [ -z "$BDADDR" ]; then
+  mkdir -p /var/lib/mu300
+  if [ ! -s "$STATE" ]; then
+    h=$(printf 'mu300-bt-%s' "$(cat /etc/machine-id)" | sha256sum | cut -c1-12)
+    first=$(printf '%02x' "$(( (0x$(echo "$h"|cut -c1-2)|2)&254 ))")
+    printf '%s:%s:%s:%s:%s:%s\n' "$first" "$(echo "$h"|cut -c3-4)" "$(echo "$h"|cut -c5-6)" "$(echo "$h"|cut -c7-8)" "$(echo "$h"|cut -c9-10)" "$(echo "$h"|cut -c11-12)" > "$STATE"
+  fi
+  BDADDR=$(cat "$STATE")
+fi
+if command -v rfkill >/dev/null 2>&1; then
+  rfkill unblock bluetooth
+else
+  for node in /sys/class/rfkill/rfkill*; do
+    [ -r "$node/type" ] && [ "$(cat "$node/type")" = bluetooth ] || continue
+    echo 0 > "$node/soft"
+  done
+fi
+sleep 2
+/opt/mu300/bin/mu300-bt-init -d /dev/ttyBT0 -p "$FW/bt_configure_pskey.ini" -r "$FW/bt_configure_rf.ini" -a "$BDADDR"
+exec btattach -B /dev/ttyBT0 -P h4

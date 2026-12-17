@@ -1,0 +1,74 @@
+#!/bin/sh
+# Keep the controller powered and reconnect paired phones when they come back in range.
+# Configuration: /etc/mu300/bluetooth.conf
+. /etc/mu300/bluetooth.conf 2>/dev/null || true
+NAME=${NAME:-MU300}
+INTERVAL=${AUTOCONNECT_INTERVAL:-15}
+DEVICE_CLASS=${DEVICE_CLASS:-0x01010c}
+CTL=/opt/mu300/busybox-bin/timeout
+ctl() { "$CTL" "${CTL_TIMEOUT:-10}" /usr/bin/bluetoothctl "$@" >/dev/null 2>&1; }
+info() { "$CTL" 5 /usr/bin/bluetoothctl info "$1" 2>/dev/null; }
+set_device_class() {
+  # Android chooses its Settings icon from the Bluetooth Class of Device.
+  # 0x01010c = Computer/Laptop, 0x5a020c = Phone/Smartphone,
+  # 0x240404 = Audio/Video Wearable Headset. Configure DEVICE_CLASS to switch.
+  [ -x /usr/bin/hciconfig ] || return 0
+  "$CTL" 5 /usr/bin/hciconfig hci0 class "$DEVICE_CLASS" >/dev/null 2>&1 || true
+}
+unblock_bt() {
+  for node in /sys/class/rfkill/rfkill*; do
+    [ -r "$node/type" ] || continue
+    [ "$(cat "$node/type" 2>/dev/null)" = bluetooth ] || continue
+    [ -w "$node/soft" ] && echo 0 > "$node/soft" 2>/dev/null || true
+  done
+}
+wait_controller() {
+  n=0
+  while [ ! -e /sys/class/bluetooth/hci0 ] && [ "$n" -lt 120 ]; do n=$((n+1)); sleep 1; done
+  [ -e /sys/class/bluetooth/hci0 ] || exit 0
+}
+wait_controller
+unblock_bt
+# power on and name the adapter; the pairing window still owns discoverable/pairable
+ctl system-alias "$NAME"
+n=0
+while [ "$n" -lt 30 ]; do
+  ctl power on
+  /usr/bin/bluetoothctl show 2>/dev/null | grep -q 'Powered: yes' && break
+  n=$((n+1)); sleep 1
+done
+# The pairing window turns this on temporarily when HFP pairing is requested.
+ctl pairable off
+# The battery GATT service and the AirSIM VoBLE gateway own their own
+# LEAdvertisement1 objects.  Do not start a third generic peripheral
+# advertisement here: it advertised the adapter name (MU300-U30-Air) alongside
+# the AirSIM service and made iOS alternate between two peripheral names.
+set_device_class
+while :; do
+  unblock_bt
+  # Re-read the icon class so an LuCI change applies without restarting the
+  # service. The variable is reset first so removing DEVICE_CLASS returns to
+  # the built-in default.
+  DEVICE_CLASS=0x01010c
+  . /etc/mu300/bluetooth.conf 2>/dev/null || true
+  set_device_class
+  "$CTL" 5 /usr/bin/btmgmt connectable on >/dev/null 2>&1 || true
+  # keep the alias stable
+  ctl system-alias "$NAME"
+  # any paired phone that is not connected: trust it and try an active reconnect
+  "$CTL" 5 /usr/bin/bluetoothctl devices 2>/dev/null | while read -r kind mac _; do
+    [ "$kind" = Device ] || continue
+    printf '%s\n' "$mac" | grep -Eq '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$' || continue
+    text=$(info "$mac")
+    printf '%s' "$text" | grep -q 'Paired: yes' || continue
+    printf '%s' "$text" | grep -q 'Trusted: yes' || ctl trust "$mac"
+    # Connected: yes is the combined property and can mean only an LE/BLE
+    # battery connection. Do not let that hide a missing HFP/BR-EDR session.
+    hfp_marker=/run/mu300-bt-hfp/dev_$(printf '%s' "$mac" | tr ':' '_')
+    [ -e "$hfp_marker" ] && continue
+    logger -t mu300-bt-autoconnect "reconnect $mac" 2>/dev/null || true
+    ctl connect "$mac"; rc=$?
+    logger -t mu300-bt-autoconnect "connect $mac rc=$rc" 2>/dev/null || true
+  done
+  sleep "$INTERVAL"
+done

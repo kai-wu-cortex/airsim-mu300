@@ -1,0 +1,26 @@
+#!/bin/sh
+# Wait for the MU300 H4 controller and BlueZ before registering the BLE GATT app.
+# Started as a procd instance, so this wait does not block boot. The previous
+# init script checked for hci0 for five seconds and then returned without
+# opening an instance, which left the GATT service with no instance after boot.
+CTL=/opt/mu300/busybox-bin/timeout
+unblock_bt() {
+	for node in /sys/class/rfkill/rfkill*; do
+		[ -r "$node/type" ] || continue
+		[ "$(cat "$node/type" 2>/dev/null)" = bluetooth ] || continue
+		[ -w "$node/soft" ] && echo 0 > "$node/soft" 2>/dev/null || true
+	done
+}
+n=0
+while [ "$n" -lt 120 ]; do
+	unblock_bt
+	if [ -e /sys/class/bluetooth/hci0 ]; then
+		"$CTL" 5 /usr/bin/bluetoothctl power on >/dev/null 2>&1 || true
+		if "$CTL" 5 /usr/bin/bluetoothctl show 2>/dev/null | grep -q 'Powered: yes'; then
+			exec /usr/bin/python3 /usr/libexec/mu300-bt-battery-gatt.py
+		fi
+	fi
+	n=$((n + 1))
+	sleep 1
+done
+exec /usr/bin/python3 /usr/libexec/mu300-bt-battery-gatt.py

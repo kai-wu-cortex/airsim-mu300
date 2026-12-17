@@ -31,6 +31,12 @@
 本项目只管理已有可用控制器；控制器缺失时明确拒绝，待取得每个目标的
 可复现组件、依赖和 ABI 证据后再开放安装。不会使用忽略依赖或强制加载。
 
+更完整的可选蓝牙能力（HFP 主动连接、BLE 电池、Android Bluetooth PAN 共享、
+BlueZ 自动授权与 AirSIM 通话期间的 HFP 保护）以独立配件包维护在
+[`contrib/mu300-bluetooth-luci/`](../contrib/mu300-bluetooth-luci/README-AIRSIM.md)；
+它不随默认安装器安装，也不替换本页已有 BlueZ 管理功能。对应的 AirSIM VoBLE
+网关另见 [`contrib/airsim-voble-mu300/`](../contrib/airsim-voble-mu300/README-AIRSIM.md)。
+
 ## 内核支持的真实状态
 
 | 组合 | 本轮离线证据 | 安装与验收状态 |

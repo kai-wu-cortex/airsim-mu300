@@ -20,6 +20,9 @@
   GPL-2.0-or-later. Official package source feed:
   https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_generic/packages/
   Source: https://www.alsa-project.org/wiki/Download
+- mu300-bluetooth-luci: optional U30 Air Bluetooth companion under
+  `contrib/mu300-bluetooth-luci/`, MIT License, Copyright (c) 2026
+  LittleNineTails. Source: https://github.com/LittleNineTails/mu300-bluetooth-luci
 - Go libraries: exact dependency lists and per-library LICENSE/NOTICE files are
   packaged under `/usr/share/doc/airsim/dependency-licenses/`; corresponding
   vendored source is in the release source bundle. They retain their licenses.

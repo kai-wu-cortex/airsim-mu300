@@ -1,0 +1,13 @@
+#!/usr/bin/python3
+"""Launcher for the U30 AirSIM VoBLE gateway."""
+import os
+import sys
+
+sys.path.insert(0, "/usr/lib/airsim-voble")
+
+from main import main  # noqa: E402
+
+if __name__ == "__main__":
+    import asyncio
+
+    asyncio.run(main())

@@ -1,0 +1,1 @@
+{"admin/services/mu300-bt":{"title":"MU300 蓝牙","order":57,"action":{"type":"view","path":"mu300-bt/status6"},"depends":{"acl":["luci-app-mu300-bt"]}}}

@@ -265,6 +265,10 @@ docs/                   实施证据、验收边界与历史设计
 保留已接入的配对列表/最近活动、短信发送参数与回执兼容、运营商及信号显示。
 
 **6.18.60、7.3.1 尚无本项目完整 ABI 和实机验收，音频安装保持禁用。**
+U30 Air 的可选蓝牙配件包在 [`contrib/mu300-bluetooth-luci/`](contrib/mu300-bluetooth-luci/README-AIRSIM.md)：提供 HFP 主动连接、BLE 电池、Android Bluetooth PAN 共享、BlueZ 自动授权和 AirSIM 通话期间的 HFP 保护。它作为独立 LuCI 应用安装，不随默认安装器安装，也不替换现有 AirSIM 蓝牙页。
+
+同一蓝牙链路的 VoBLE 网关在 [`contrib/airsim-voble-mu300/`](contrib/airsim-voble-mu300/README-AIRSIM.md)：作为可选服务提供 AirSIM VoBLE GATT、配对与加密音频桥接；同样不随默认安装器安装，独立于 Wi-Fi 和 Relay。
+
 蓝牙可选驱动也不从通用软件源自动安装。5.4 沿用既有 U30 验证组合与严格预检；
 2026-11-11 已安装 develop 候选到 U30 Air，基础检查通过，人工功能验收待完成。
 当前设备的联网切换布局未匹配，且没有可用 BlueZ 控制器，这两项保持禁用。
